@@ -9,7 +9,6 @@ import random
 import re
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -33,6 +32,7 @@ GAMES_BRANCH = "main"
 GAMES_FOLDER = "files"
 BASE_PORT = 8000
 MAX_WORKERS = 24
+MIN_SYNC_INTERVAL_SEC = 15.0
 WINDOW_TITLE = "Ali's Productions Presents CODEX-RETURNS"
 
 DEFAULT_QUOTES = [
@@ -76,7 +76,6 @@ FALLBACK_UI_HTML = """<!DOCTYPE html>
   --gold: #d4af37;
   --text: #f5f5f7;
   --muted: #9e98a2;
-  --ok: #28e070;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
@@ -142,9 +141,7 @@ button {
   border-radius: 5px;
   font-weight: 700;
   letter-spacing: 0.8px;
-  transition: transform 0.12s ease, opacity 0.15s ease;
 }
-button:active { transform: scale(0.98); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-primary {
   width: 100%;
@@ -352,8 +349,6 @@ th { color: var(--gold); font-size: 0.78rem; text-transform: uppercase; }
 <script>
 let sessionUser = null;
 let allGames = [];
-let maintenanceInfo = null;
-let currentCfg = {};
 
 function $(id) { return document.getElementById(id); }
 function esc(s) {
@@ -417,7 +412,6 @@ $("input-password").addEventListener("keydown", e => { if (e.key === "Enter") $(
 
 function enterAuthenticatedSession(user, maint) {
   sessionUser = user;
-  maintenanceInfo = maint;
   $("user-greeting").textContent = `Hello ${user.name}!`;
   $("user-badge").textContent = `${user.role || "member"}${user.badge ? " · " + user.badge : ""}`.toUpperCase();
   if (maint && maint.enabled && !(maint.allow_admin_bypass && user.role === "admin")) {
@@ -458,7 +452,7 @@ function renderPorts(servers) {
     return;
   }
   $("ports-bar").innerHTML = servers.map(s =>
-    `<span style="margin-right:0.8rem;">#${esc(s.number)} ${esc(s.name)} → <strong>:${esc(s.port)}</strong></span>`
+    `<span style="margin-right:0.8rem;">#${esc(s.number)} ${esc(s.name)} -> <strong>:${esc(s.port)}</strong></span>`
   ).join("");
 }
 
@@ -594,7 +588,6 @@ $("btn-save-cfg").addEventListener("click", async () => {
     max_workers: parseInt($("cfg-workers").value, 10) || 24
   });
   if (res.ok) {
-    currentCfg = res.config;
     await window.pywebview.api.sync_assets(true);
     refreshGames(true);
   }
@@ -602,13 +595,12 @@ $("btn-save-cfg").addEventListener("click", async () => {
 
 window.addEventListener("pywebviewready", async () => {
   showView("login");
-  $("login-sync-status").textContent = "Syncing remote assets & user table...";
+  $("login-sync-status").textContent = "Scanning remote assets & user table...";
   const boot = await window.pywebview.api.bootstrap_client();
   if (boot && boot.config) {
-    currentCfg = boot.config;
-    $("cfg-assets-repo").value = currentCfg.assets_repo_url || "";
-    $("cfg-games-repo").value = currentCfg.games_repo_url || "";
-    $("cfg-workers").value = currentCfg.max_workers || 24;
+    $("cfg-assets-repo").value = boot.config.assets_repo_url || "";
+    $("cfg-games-repo").value = boot.config.games_repo_url || "";
+    $("cfg-workers").value = boot.config.max_workers || 24;
   }
   if (boot && boot.quote) {
     $("quote-text").textContent = (boot.quote.lines || []).join("\\n");
@@ -653,22 +645,9 @@ def maximize_app_window(win):
             pass
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def verify_salted_password(password: str, salt_b64: str, expected_hash_hex: str, iterations: int = 200_000) -> bool:
+def verify_salted_password(
+    password: str, salt_b64: str, expected_hash_hex: str, iterations: int = 200_000
+) -> bool:
     if not password or not salt_b64 or not expected_hash_hex:
         return False
     try:
@@ -697,7 +676,7 @@ def build_session(pool_size: int = MAX_WORKERS) -> requests.Session:
     session = requests.Session()
     session.headers.update(
         {
-            "User-Agent": "CodeX-Returns-Bootstrap/1.0",
+            "User-Agent": "CodeX-Returns-Bootstrap/1.1",
             "Accept": "application/vnd.github+json",
         }
     )
@@ -772,7 +751,11 @@ def get_battery_status() -> dict:
         if bat is not None:
             pct = max(0, min(100, int(round(bat.percent))))
             charging = bool(bat.power_plugged)
-            return {"percent": pct, "charging": charging, "label": f"{pct}% {'(AC)' if charging else ''}".strip()}
+            return {
+                "percent": pct,
+                "charging": charging,
+                "label": f"{pct}% {'(AC)' if charging else ''}".strip(),
+            }
     except Exception:
         pass
     return {"percent": None, "charging": False, "label": "AC / Desktop"}
@@ -845,7 +828,9 @@ def _parse_lfs_pointer(data: bytes) -> tuple[str, int] | None:
     return oid_match.group(1), int(size_match.group(1))
 
 
-def _resolve_lfs_download_url(session: requests.Session, owner: str, repo: str, oid: str, size: int) -> str:
+def _resolve_lfs_download_url(
+    session: requests.Session, owner: str, repo: str, oid: str, size: int
+) -> str:
     batch_url = f"https://github.com/{quote(owner)}/{quote(repo)}.git/info/lfs/objects/batch"
     payload = {
         "operation": "download",
@@ -855,7 +840,10 @@ def _resolve_lfs_download_url(session: requests.Session, owner: str, repo: str, 
     resp = session.post(
         batch_url,
         json=payload,
-        headers={"Accept": "application/vnd.git-lfs+json", "Content-Type": "application/vnd.git-lfs+json"},
+        headers={
+            "Accept": "application/vnd.git-lfs+json",
+            "Content-Type": "application/vnd.git-lfs+json",
+        },
         timeout=30,
     )
     resp.raise_for_status()
@@ -930,7 +918,11 @@ class GameBootHTTPHandler(SimpleHTTPRequestHandler):
                 raw = fs_path.read_text(encoding="utf-8", errors="replace")
                 snippet = build_boot_snippet(self.boot_enabled)
                 if snippet and "codex-browser-boot" not in raw:
-                    raw = re.sub(r"(<body[^>]*>)", r"\1" + snippet, raw, count=1, flags=re.IGNORECASE) if "<body" in raw.lower() else snippet + raw
+                    raw = (
+                        re.sub(r"(<body[^>]*>)", r"\1" + snippet, raw, count=1, flags=re.IGNORECASE)
+                        if "<body" in raw.lower()
+                        else snippet + raw
+                    )
                 encoded = raw.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -953,6 +945,7 @@ class LauncherAPI:
     def __init__(self):
         self._state_lock = threading.Lock()
         self._server_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._state = self._load_state()
         self._apply_config_to_runtime(self._state["config"])
 
@@ -961,6 +954,7 @@ class LauncherAPI:
         self._ui_server: ThreadingHTTPServer | None = None
         self._ui_port: int | None = None
         self._started_at = time.monotonic()
+        self._last_asset_sync_at: float = 0.0
 
         # Active user session is strictly in-memory; never persisted to disk
         self._active_user: dict | None = None
@@ -970,7 +964,12 @@ class LauncherAPI:
         self._users: list[dict] = []
         self._quotes: list[tuple[str, str]] = list(DEFAULT_QUOTES)
         self._last_quote_idx: int | None = None
-        self._maintenance: dict = {"enabled": False, "message": "", "eta": "", "allow_admin_bypass": True}
+        self._maintenance: dict = {
+            "enabled": False,
+            "message": "",
+            "eta": "",
+            "allow_admin_bypass": True,
+        }
         self._announcement: str = ""
         self._games_meta: dict[str, dict] = {}
 
@@ -979,7 +978,11 @@ class LauncherAPI:
         play_counts: dict[str, int] = {}
         playtime_sec: dict[str, float] = {}
         activity: list[dict] = []
-        metrics = {"total_launches": 0, "total_downloaded_bytes": 0, "total_playtime_sec": 0.0}
+        metrics = {
+            "total_launches": 0,
+            "total_downloaded_bytes": 0,
+            "total_playtime_sec": 0.0,
+        }
 
         if USER_STATE_PATH.exists():
             try:
@@ -1014,9 +1017,13 @@ class LauncherAPI:
             pass
 
     def _apply_config_to_runtime(self, cfg: dict):
-        self.assets_owner, self.assets_repo = parse_github_repo(cfg.get("assets_repo_url") or ASSETS_REPO_URL)
+        self.assets_owner, self.assets_repo = parse_github_repo(
+            cfg.get("assets_repo_url") or ASSETS_REPO_URL
+        )
         self.assets_branch = (cfg.get("assets_branch") or ASSETS_BRANCH).strip() or "main"
-        self.games_owner, self.games_repo = parse_github_repo(cfg.get("games_repo_url") or GAMES_REPO_URL)
+        self.games_owner, self.games_repo = parse_github_repo(
+            cfg.get("games_repo_url") or GAMES_REPO_URL
+        )
         self.games_branch = (cfg.get("games_branch") or GAMES_BRANCH).strip() or "main"
         self.games_folder = (cfg.get("games_folder") or GAMES_FOLDER).strip().strip("/") or "files"
         self.max_workers = max(1, min(64, int(cfg.get("max_workers") or MAX_WORKERS)))
@@ -1046,7 +1053,9 @@ class LauncherAPI:
         if not self._window:
             return
         try:
-            self._window.evaluate_js(f"window.updateLaunchProgress && window.updateLaunchProgress({json.dumps(payload)});")
+            self._window.evaluate_js(
+                f"window.updateLaunchProgress && window.updateLaunchProgress({json.dumps(payload)});"
+            )
         except Exception:
             pass
 
@@ -1063,74 +1072,131 @@ class LauncherAPI:
         resp.raise_for_status()
         return resp.content
 
+    def _fetch_assets_tree_files(self) -> dict[str, str]:
+        """Scan all files in the assets repository and return {rel_path: blob_sha}."""
+        url = (
+            f"https://api.github.com/repos/{quote(self.assets_owner)}/{quote(self.assets_repo)}"
+            f"/git/trees/{quote(self.assets_branch)}?recursive=1"
+        )
+        resp = self.session.get(url, timeout=25)
+        if resp.status_code == 403:
+            raise RuntimeError("GitHub API rate limit reached.")
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("truncated"):
+            raise RuntimeError("Assets repository tree exceeded GitHub API limit.")
+
+        found: dict[str, str] = {}
+        for item in data.get("tree", []):
+            if item.get("type") != "blob":
+                continue
+            raw_path = str(item.get("path") or "").strip("/")
+            if not raw_path or ".." in Path(raw_path).parts:
+                continue
+            found[raw_path] = str(item.get("sha") or "")
+        return found
+
     def sync_assets(self, force: bool = False) -> dict:
-        """Fetch manifest.json from assets repo and download only changed/missing files."""
-        ASSETS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        manifest_path = ASSETS_CACHE_DIR / "manifest.json"
-        synced_count = 0
-        used_cache = False
-        msg = "Assets synced."
+        """
+        Rescan the assets repo tree on sync, download only changed/new files,
+        enforce a small minimum pause between rapid rescans, and fall back smoothly to cache.
+        """
+        with self._sync_lock:
+            ASSETS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            sha_record_path = ASSETS_CACHE_DIR / ".codex_assets_shas.json"
+            cached_shas: dict[str, str] = {}
+            if sha_record_path.is_file():
+                try:
+                    loaded = json.loads(sha_record_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cached_shas = {str(k): str(v) for k, v in loaded.items()}
+                except Exception:
+                    cached_shas = {}
 
-        try:
-            manifest_bytes = self._fetch_bytes(self._raw_asset_url("manifest.json"), timeout=20)
-            manifest = json.loads(manifest_bytes.decode("utf-8"))
-            manifest_path.write_bytes(manifest_bytes)
+            now = time.monotonic()
+            elapsed_since_sync = now - self._last_asset_sync_at
+            if self._last_asset_sync_at > 0 and elapsed_since_sync < MIN_SYNC_INTERVAL_SEC:
+                wait_left = round(MIN_SYNC_INTERVAL_SEC - elapsed_since_sync, 1)
+                self._load_synced_data()
+                return {
+                    "ok": True,
+                    "synced": 0,
+                    "used_cache": True,
+                    "message": f"Using cached assets (next rescan in {wait_left}s).",
+                }
 
-            files_map = manifest.get("files") if isinstance(manifest, dict) else {}
-            if not isinstance(files_map, dict):
-                files_map = {}
+            synced_count = 0
+            used_cache = False
+            msg = "Assets scanned."
 
-            to_download: list[str] = []
-            for rel_path, meta in files_map.items():
-                safe_rel = Path(str(rel_path)).as_posix().lstrip("/")
-                if not safe_rel or ".." in safe_rel.split("/"):
-                    continue
-                expected_sha = meta.get("sha256") if isinstance(meta, dict) else None
-                dest = ASSETS_CACHE_DIR / safe_rel
-                if not force and dest.is_file() and expected_sha:
-                    if sha256_file(dest).lower() == str(expected_sha).lower():
-                        continue
-                to_download.append(safe_rel)
+            try:
+                remote_tree = self._fetch_assets_tree_files()
+                self._last_asset_sync_at = time.monotonic()
 
-            def _dl_one(rel_p: str) -> bool:
-                data = self._fetch_bytes(self._raw_asset_url(rel_p), timeout=30)
-                expected = (files_map.get(rel_p) or {}).get("sha256")
-                if expected and sha256_bytes(data).lower() != str(expected).lower():
-                    raise RuntimeError(f"Checksum mismatch for {rel_p}")
-                out = ASSETS_CACHE_DIR / rel_p
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(data)
-                return True
+                to_download: list[tuple[str, str]] = []
+                for rel_path, remote_sha in sorted(remote_tree.items()):
+                    dest = ASSETS_CACHE_DIR / rel_path
+                    if (
+                        force
+                        or not dest.is_file()
+                        or not remote_sha
+                        or cached_shas.get(rel_path) != remote_sha
+                    ):
+                        to_download.append((rel_path, remote_sha))
 
-            if to_download:
-                with ThreadPoolExecutor(max_workers=min(self.max_workers, len(to_download))) as pool:
-                    futs = [pool.submit(_dl_one, p) for p in to_download]
-                    for fut in as_completed(futs):
-                        fut.result()
-                        synced_count += 1
+                for existing in list(ASSETS_CACHE_DIR.rglob("*")):
+                    if existing.is_file() and existing.name != ".codex_assets_shas.json":
+                        rel = existing.relative_to(ASSETS_CACHE_DIR).as_posix()
+                        if rel not in remote_tree:
+                            existing.unlink(missing_ok=True)
+                            cached_shas.pop(rel, None)
 
-            msg = f"Synced {synced_count} updated asset(s)." if synced_count else "Assets up to date."
-        except Exception as e:
-            used_cache = True
-            msg = f"Offline/cache mode ({e})"
+                def _dl_asset(item: tuple[str, str]) -> tuple[str, str]:
+                    rel_p, r_sha = item
+                    data = self._fetch_bytes(self._raw_asset_url(rel_p), timeout=30)
+                    out = (ASSETS_CACHE_DIR / rel_p).resolve()
+                    if not str(out).startswith(str(ASSETS_CACHE_DIR.resolve())):
+                        raise RuntimeError(f"Unsafe asset path blocked: {rel_p}")
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(data)
+                    return rel_p, r_sha
 
-        # Ensure fallback UI exists if no custom index.html was provided
-        ui_index = ASSETS_CACHE_DIR / "ui" / "index.html"
-        if not ui_index.is_file():
-            ui_index.parent.mkdir(parents=True, exist_ok=True)
-            ui_index.write_text(FALLBACK_UI_HTML, encoding="utf-8")
+                if to_download:
+                    with ThreadPoolExecutor(
+                        max_workers=min(self.max_workers, len(to_download))
+                    ) as pool:
+                        futs = [pool.submit(_dl_asset, pair) for pair in to_download]
+                        for fut in as_completed(futs):
+                            rel_done, sha_done = fut.result()
+                            if sha_done:
+                                cached_shas[rel_done] = sha_done
+                            synced_count += 1
 
-        self._load_synced_data()
-        return {"ok": True, "synced": synced_count, "used_cache": used_cache, "message": msg}
+                sha_record_path.write_text(json.dumps(cached_shas, indent=2), encoding="utf-8")
+                msg = (
+                    f"Scanned {len(remote_tree)} asset(s) — updated {synced_count}."
+                    if synced_count
+                    else f"Scanned {len(remote_tree)} asset(s) — all up to date."
+                )
+            except Exception as e:
+                self._last_asset_sync_at = time.monotonic()
+                used_cache = True
+                msg = f"Using cached assets ({e})"
+
+            ui_index = ASSETS_CACHE_DIR / "ui" / "index.html"
+            if not ui_index.is_file():
+                ui_index.parent.mkdir(parents=True, exist_ok=True)
+                ui_index.write_text(FALLBACK_UI_HTML, encoding="utf-8")
+
+            self._load_synced_data()
+            return {"ok": True, "synced": synced_count, "used_cache": used_cache, "message": msg}
 
     def _load_synced_data(self):
-        # 1. Users from users.b64 (base64-encoded JSON list of {name, salt, password_hash, iterations, role, badge, disabled})
         users_b64_path = ASSETS_CACHE_DIR / "users.b64"
         loaded_users: list[dict] = []
         if users_b64_path.is_file():
             try:
-                raw_b64 = users_b64_path.read_text(encoding="utf-8").strip()
-                raw_b64 = re.sub(r"\s+", "", raw_b64)
+                raw_b64 = re.sub(r"\s+", "", users_b64_path.read_text(encoding="utf-8").strip())
                 decoded_json = base64.b64decode(raw_b64).decode("utf-8")
                 parsed = json.loads(decoded_json)
                 if isinstance(parsed, list):
@@ -1139,7 +1205,6 @@ class LauncherAPI:
                 loaded_users = []
         self._users = loaded_users
 
-        # 2. Maintenance & announcement from status.json
         maint = {"enabled": False, "message": "", "eta": "", "allow_admin_bypass": True}
         announcement = ""
         status_path = ASSETS_CACHE_DIR / "status.json"
@@ -1155,7 +1220,6 @@ class LauncherAPI:
         self._maintenance = maint
         self._announcement = announcement
 
-        # 3. Quotes & optional repo overrides from config.json
         quotes = list(DEFAULT_QUOTES)
         cfg_path = ASSETS_CACHE_DIR / "config.json"
         if cfg_path.is_file():
@@ -1174,7 +1238,6 @@ class LauncherAPI:
                 pass
         self._quotes = quotes
 
-        # 4. Optional games metadata from games_meta.json
         meta_map: dict[str, dict] = {}
         meta_path = ASSETS_CACHE_DIR / "games_meta.json"
         if meta_path.is_file():
@@ -1322,7 +1385,11 @@ class LauncherAPI:
             if not game_name or not sub_path:
                 continue
             grouped.setdefault(game_name, []).append(
-                {"path": sub_path, "sha": item.get("sha", ""), "size": int(item.get("size") or 0)}
+                {
+                    "path": sub_path,
+                    "sha": item.get("sha", ""),
+                    "size": int(item.get("size") or 0),
+                }
             )
 
         for name in grouped:
@@ -1378,7 +1445,11 @@ class LauncherAPI:
 
         cached = self._load_index_cache()
         if cached and not force_refresh:
-            return {"ok": True, "games": self._enrich_games(cached), "servers": self._serialize_servers()}
+            return {
+                "ok": True,
+                "games": self._enrich_games(cached),
+                "servers": self._serialize_servers(),
+            }
 
         try:
             grouped = self._fetch_repo_games_tree()
@@ -1388,10 +1459,19 @@ class LauncherAPI:
                 for idx, name in enumerate(names, start=1)
             ]
             self._save_index_cache(games)
-            return {"ok": True, "games": self._enrich_games(games), "servers": self._serialize_servers()}
+            return {
+                "ok": True,
+                "games": self._enrich_games(games),
+                "servers": self._serialize_servers(),
+            }
         except Exception as e:
             if cached:
-                return {"ok": True, "games": self._enrich_games(cached), "servers": self._serialize_servers(), "warning": str(e)}
+                return {
+                    "ok": True,
+                    "games": self._enrich_games(cached),
+                    "servers": self._serialize_servers(),
+                    "warning": str(e),
+                }
             return {"ok": False, "error": str(e), "servers": self._serialize_servers()}
 
     def _download_game_file(self, game_name: str, file_info: dict, dest_dir: Path) -> int:
@@ -1405,7 +1485,9 @@ class LauncherAPI:
         lfs_ptr = _parse_lfs_pointer(content)
         if lfs_ptr is not None:
             oid, size = lfs_ptr
-            lfs_url = _resolve_lfs_download_url(self.session, self.games_owner, self.games_repo, oid, size)
+            lfs_url = _resolve_lfs_download_url(
+                self.session, self.games_owner, self.games_repo, oid, size
+            )
             resp = self.session.get(lfs_url, stream=True, timeout=180)
             resp.raise_for_status()
             chunks = [c for c in resp.iter_content(chunk_size=65536) if c]
@@ -1418,7 +1500,9 @@ class LauncherAPI:
         out_path.write_bytes(content)
         return len(content)
 
-    def _ensure_game_smart_cached(self, game_number: int, game_name: str, files: list[dict], force_redownload: bool) -> tuple[Path, str]:
+    def _ensure_game_smart_cached(
+        self, game_number: int, game_name: str, files: list[dict], force_redownload: bool
+    ) -> tuple[Path, str]:
         dest_dir = GAMES_CACHE_DIR / game_name
         manifest_file = dest_dir / ".codex_manifest.json"
         index_file = dest_dir / "index.html"
@@ -1445,7 +1529,6 @@ class LauncherAPI:
             if not target.is_file() or not expected_sha or cached_shas.get(p) != expected_sha:
                 changed_files.append(f)
 
-        # Remove stale files no longer in upstream game folder
         if desired_shas:
             for existing in list(dest_dir.rglob("*")):
                 if existing.is_file() and existing.name != ".codex_manifest.json":
@@ -1471,7 +1554,10 @@ class LauncherAPI:
         start_t = time.monotonic()
 
         with ThreadPoolExecutor(max_workers=min(self.max_workers, max(1, total))) as pool:
-            futs = {pool.submit(self._download_game_file, game_name, f, dest_dir): f for f in changed_files}
+            futs = {
+                pool.submit(self._download_game_file, game_name, f, dest_dir): f
+                for f in changed_files
+            }
             for fut in as_completed(futs):
                 f_info = futs[fut]
                 nbytes = fut.result()
@@ -1595,18 +1681,28 @@ class LauncherAPI:
         num = int(game_number)
         list_res = self.get_games_list(force_refresh=False)
         if not list_res.get("ok"):
-            return {"ok": False, "error": list_res.get("error", "Could not load games."), "servers": self._serialize_servers()}
+            return {
+                "ok": False,
+                "error": list_res.get("error", "Could not load games."),
+                "servers": self._serialize_servers(),
+            }
 
         target = next((g for g in list_res["games"] if int(g["number"]) == num), None)
         if target is None:
             list_res = self.get_games_list(force_refresh=True)
             target = next((g for g in list_res.get("games", []) if int(g["number"]) == num), None)
         if target is None:
-            return {"ok": False, "error": f"Game #{num} not found.", "servers": self._serialize_servers()}
+            return {
+                "ok": False,
+                "error": f"Game #{num} not found.",
+                "servers": self._serialize_servers(),
+            }
 
         game_name = target["name"]
         files = target.get("files") or [{"path": "index.html", "sha": ""}]
-        game_dir, source = self._ensure_game_smart_cached(num, game_name, files, bool(force_redownload))
+        game_dir, source = self._ensure_game_smart_cached(
+            num, game_name, files, bool(force_redownload)
+        )
         port, url = self._start_game_server(num, game_name, game_dir)
         self.open_game_window(url, game_name, num, target.get("window"))
 
@@ -1614,7 +1710,9 @@ class LauncherAPI:
         with self._state_lock:
             k = str(num)
             self._state["play_counts"][k] = int(self._state["play_counts"].get(k, 0)) + 1
-            self._state["metrics"]["total_launches"] = int(self._state["metrics"].get("total_launches", 0)) + 1
+            self._state["metrics"]["total_launches"] = (
+                int(self._state["metrics"].get("total_launches", 0)) + 1
+            )
             self._state["activity"].append(
                 {
                     "timestamp": datetime.now().strftime("%Y-%m-%d %I:%M:%S %p"),
@@ -1630,8 +1728,17 @@ class LauncherAPI:
             self._state["activity"] = self._state["activity"][-120:]
             self._save_state()
 
-        self._emit_progress({"game_number": num, "game_name": game_name, "stage": "Running", "percent": 100.0})
-        return {"ok": True, "number": num, "name": game_name, "port": port, "url": url, "servers": self._serialize_servers()}
+        self._emit_progress(
+            {"game_number": num, "game_name": game_name, "stage": "Running", "percent": 100.0}
+        )
+        return {
+            "ok": True,
+            "number": num,
+            "name": game_name,
+            "port": port,
+            "url": url,
+            "servers": self._serialize_servers(),
+        }
 
     def get_library_details(self) -> dict:
         ok, err = self._require_auth()
@@ -1645,8 +1752,14 @@ class LauncherAPI:
                     continue
                 sz = get_dir_size_bytes(folder)
                 total_bytes += sz
-                cnt = sum(1 for f in folder.rglob("*") if f.is_file() and f.name != ".codex_manifest.json")
-                items.append({"name": folder.name, "size_label": format_size(sz), "file_count": cnt})
+                cnt = sum(
+                    1
+                    for f in folder.rglob("*")
+                    if f.is_file() and f.name != ".codex_manifest.json"
+                )
+                items.append(
+                    {"name": folder.name, "size_label": format_size(sz), "file_count": cnt}
+                )
         return {"ok": True, "items": items, "total_size_label": format_size(total_bytes)}
 
     def delete_game_cache(self, game_name: str) -> dict:
@@ -1681,8 +1794,22 @@ class LauncherAPI:
         with self._state_lock:
             total_pt = float(self._state["metrics"].get("total_playtime_sec", 0.0))
             total_launches = int(self._state["metrics"].get("total_launches", 0))
-        cached_cnt = sum(1 for p in GAMES_CACHE_DIR.iterdir() if p.is_dir() and (p / "index.html").is_file()) if GAMES_CACHE_DIR.exists() else 0
-        return get_system_stats(active_cnt, cached_cnt, time.monotonic() - self._started_at, total_pt, total_launches)
+        cached_cnt = (
+            sum(
+                1
+                for p in GAMES_CACHE_DIR.iterdir()
+                if p.is_dir() and (p / "index.html").is_file()
+            )
+            if GAMES_CACHE_DIR.exists()
+            else 0
+        )
+        return get_system_stats(
+            active_cnt,
+            cached_cnt,
+            time.monotonic() - self._started_at,
+            total_pt,
+            total_launches,
+        )
 
     def save_settings(self, new_cfg: dict) -> dict:
         if not isinstance(new_cfg, dict):
@@ -1690,7 +1817,13 @@ class LauncherAPI:
         try:
             with self._state_lock:
                 merged = dict(self._state["config"])
-                for k in ("assets_repo_url", "assets_branch", "games_repo_url", "games_branch", "games_folder"):
+                for k in (
+                    "assets_repo_url",
+                    "assets_branch",
+                    "games_repo_url",
+                    "games_branch",
+                    "games_folder",
+                ):
                     if k in new_cfg and str(new_cfg[k]).strip():
                         merged[k] = str(new_cfg[k]).strip()
                 if "max_workers" in new_cfg:
