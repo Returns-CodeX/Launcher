@@ -28,7 +28,7 @@ import webview
 ASSETS_REPO_URL = "https://github.com/Returns-CodeX/assets"
 ASSETS_BRANCH = "main"
 GAMES_REPO_URL = "https://github.com/Returns-CodeX/CodeX-files"
-GAMES_BRANCH = "main"
+GAMES_BRANCH = "files"
 GAMES_FOLDER = "files"
 BASE_PORT = 8000
 MAX_WORKERS = 24
