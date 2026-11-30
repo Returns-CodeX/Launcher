@@ -21,7 +21,7 @@ import webview
 # 1. PUT YOUR GITHUB REPO LINK HERE
 # ==============================================================================
 GITHUB_REPO_URL = "https://github.com/Returns-CodeX/CodeX-files"
-BRANCH = "main"          # Automatically tries "master" if "main" returns 404
+BRANCH = "files"          # Automatically tries "master" if "main" returns 404
 GAMES_FOLDER = "files"   # Searches for folders inside "<repo>/files/<game_name>/"
 BASE_PORT = 8000         # Game #12 -> http://127.0.0.1:8012/index.html
 MAX_WORKERS = 24         # Parallel downloads for repos with 1,000+ games
