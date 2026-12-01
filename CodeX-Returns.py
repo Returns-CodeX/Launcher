@@ -27,35 +27,13 @@ import webview
 # ==============================================================================
 ASSETS_REPO_URL = "https://github.com/Returns-CodeX/assets"
 ASSETS_BRANCH = "main"
-
-GAME_REPOS = [
-    {
-        "url": "https://github.com/Returns-CodeX/CodeX-files",
-        "branch": "files",
-        "folder": "files",
-    },
-    {
-        "url": "https://github.com/Returns-CodeX/VIP",
-        "branch": "main",
-        "folder": "games",
-    },
-]
-
+GAMES_REPO_URL = "https://github.com/Returns-CodeX/CodeX-files"
+GAMES_BRANCH = "files"
+GAMES_FOLDER = "files"
 BASE_PORT = 8000
 MAX_WORKERS = 24
 MIN_SYNC_INTERVAL_SEC = 15.0
 WINDOW_TITLE = "Ali's Productions Presents CODEX-RETURNS"
-
-DEFAULT_CONFIG = {
-    "assets_repo_url": ASSETS_REPO_URL,
-    "assets_branch": ASSETS_BRANCH,
-    "game_repos": GAME_REPOS,
-    "max_workers": MAX_WORKERS,
-    "show_boot_overlay": True,
-    "bg_interaction_mode": "repel",
-    "bg_density": 84,
-}
-
 
 DEFAULT_QUOTES = [
     ("It is fine to get hurt\nwounds always heal\nanyways, chicks dig scars.", "ALI"),
@@ -63,6 +41,18 @@ DEFAULT_QUOTES = [
     ("I don't need\na comeback,\nI never left and never will.", "ALI"),
     ("Scars are just,\nproof I showed up\nand survived.", "ALI"),
 ]
+
+DEFAULT_CONFIG = {
+    "assets_repo_url": ASSETS_REPO_URL,
+    "assets_branch": ASSETS_BRANCH,
+    "games_repo_url": GAMES_REPO_URL,
+    "games_branch": GAMES_BRANCH,
+    "games_folder": GAMES_FOLDER,
+    "max_workers": MAX_WORKERS,
+    "show_boot_overlay": True,
+    "bg_interaction_mode": "repel",
+    "bg_density": 84,
+}
 
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / ".cache"
