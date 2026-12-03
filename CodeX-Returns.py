@@ -1,217 +1,696 @@
+import base64
 import ctypes
+import hashlib
+import hmac
+import importlib
 import json
 import os
+import platform
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-import requests
-import webview
+# ==============================================================================
+# 1. BOOTSTRAP CONFIGURATION & DEPENDENCY AUTO-INSTALL
+# ==============================================================================
+ASSETS_REPO_URL = "https://github.com/Returns-CodeX/assets"
+ASSETS_BRANCH = "main"
+MAIN_SCRIPT_REPO_PATH = "main.py"
 
-# ==============================================================================
-# 1. PUT YOUR GITHUB REPO LINK HERE
-# ==============================================================================
-GITHUB_REPO_URL = "https://github.com/Returns-CodeX/CodeX-files"
-BRANCH = "main"          # Automatically tries "master" if "main" returns 404
-GAMES_FOLDER = "files"   # Searches for folders inside "<repo>/files/<game_name>/"
-BASE_PORT = 8000         # Game #12 -> http://127.0.0.1:8012/index.html
-MAX_WORKERS = 24         # Parallel downloads for repos with 1,000+ games
+GAMES_REPO_URL = "https://github.com/Returns-CodeX/CodeX-files"
+GAMES_BRANCH = "files"
+GAMES_FOLDER = "files"
 
-# ==============================================================================
-# 2. CUSTOM MINECRAFT-STYLE QUOTES (ADD MORE TUPLES ANYTIME)
-# ==============================================================================
-QUOTES = [
-    (
-        '"It is fine to get hurt\n'
-        ' wounds always heal\n'
-        ' anyways, chicks dig scars."',
-        "ALI"
-    ),
-    (
-        '"I don\'t hold grudges,\n'
-        ' I just remember\n'
-        ' who was there."',
-        "ALI"
-    ),
-    (
-        '"I don\'t need\n'
-        ' a comeback,\n'
-        ' I never left and never will."',
-        "ALI"
-    ),
-    (
-        '"Scars are just,\n'
-        ' proof I showed up\n'
-        ' and survived."',
-        "ALI"
-    ),
+BASE_PORT = 8000
+MAX_WORKERS = 24
+MIN_SYNC_INTERVAL_SEC = 15.0
+DEFAULT_MESSAGE_POLL_SEC = 60.0
+WINDOW_TITLE = "Ali's Productions Presents CODEX-RETURNS"
+
+REQUIRED_PACKAGES = [
+    ("requests", "requests"),
+    ("webview", "pywebview"),
+    ("psutil", "psutil"),
 ]
+
+DEFAULT_QUOTES = [
+    ("It is fine to get hurt\nwounds always heal\nanyways, chicks dig scars.", "ALI"),
+    ("I don't hold grudges,\nI just remember\nwho was there.", "ALI"),
+    ("I don't need\na comeback,\nI never left and never will.", "ALI"),
+    ("Scars are just,\nproof I showed up\nand survived.", "ALI"),
+]
+
+DEFAULT_CONFIG = {
+    "assets_repo_url": ASSETS_REPO_URL,
+    "assets_branch": ASSETS_BRANCH,
+    "games_repo_url": GAMES_REPO_URL,
+    "games_branch": GAMES_BRANCH,
+    "games_folder": GAMES_FOLDER,
+    "max_workers": MAX_WORKERS,
+    "show_boot_overlay": True,
+    "bg_interaction_mode": "repel",
+    "bg_density": 115,
+    "message_poll_interval_sec": DEFAULT_MESSAGE_POLL_SEC,
+}
 
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / ".cache"
+ASSETS_CACHE_DIR = CACHE_DIR / "assets"
 GAMES_CACHE_DIR = CACHE_DIR / "games"
+SAVES_CACHE_DIR = CACHE_DIR / "saves"
 INDEX_CACHE_PATH = CACHE_DIR / "games_index.json"
-LAST_QUOTE_PATH = CACHE_DIR / "last_quote.json"
+USER_STATE_PATH = CACHE_DIR / "launcher_state.json"
 
-BROWSER_INTRO_SNIPPET = """
-<!-- CODEX-RETURNS BROWSER BOOT OVERLAY -->
-<style id="codex-boot-style">
-#codex-browser-boot {
-    position: fixed;
-    inset: 0;
-    z-index: 2147483647;
-    background: radial-gradient(circle at center, #1c0206 0%, #000000 78%);
-    color: #f5f5f5;
-    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
-    transition: opacity 0.55s ease, transform 0.55s ease;
-}
-#codex-browser-boot.codex-fade-out {
-    opacity: 0;
-    transform: scale(1.03);
-    pointer-events: none;
-}
-#codex-browser-boot .cx-sub {
-    font-size: 12px;
-    letter-spacing: 4px;
-    text-transform: uppercase;
-    color: #d4af37;
-}
-#codex-browser-boot .cx-logo {
-    font-size: clamp(30px, 6vw, 62px);
-    font-weight: 900;
-    letter-spacing: 4px;
-    color: #ff0022;
-    text-shadow: 0 0 20px rgba(255, 0, 34, 0.9), 0 0 42px rgba(255, 0, 34, 0.35);
-}
-#codex-browser-boot .cx-bar {
-    width: min(360px, 75vw);
-    height: 6px;
-    background: rgba(255, 255, 255, 0.08);
-    border-radius: 999px;
-    overflow: hidden;
-}
-#codex-browser-boot .cx-bar-fill {
-    width: 100%;
-    height: 100%;
-    transform-origin: left center;
-    background: linear-gradient(90deg, #8a0012, #ff0022, #ff3352);
-    animation: cxLoad 1.25s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-#codex-browser-boot .cx-tag {
-    font-size: 13px;
-    letter-spacing: 2px;
-    color: #ff3352;
-}
-@keyframes cxLoad {
-    0% { transform: scaleX(0.05); }
-    100% { transform: scaleX(1); }
-}
-</style>
-<div id="codex-browser-boot" aria-hidden="true">
-    <div class="cx-sub">Ali's Productions Presents</div>
-    <div class="cx-logo">CODEX-RETURNS</div>
-    <div class="cx-bar"><div class="cx-bar-fill"></div></div>
-    <div class="cx-tag">INITIALIZING GAME STREAM...</div>
+MINECRAFT_GAME_NUMBER = 9999
+MINECRAFT_GAME_NAME = "Minecraft"
+
+
+def _ensure_packages() -> list[str]:
+    installed_now: list[str] = []
+    for mod_name, pip_name in REQUIRED_PACKAGES:
+        try:
+            importlib.import_module(mod_name)
+        except Exception:
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", "--quiet", pip_name],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                importlib.invalidate_caches()
+                importlib.import_module(mod_name)
+                installed_now.append(pip_name)
+            except Exception:
+                pass
+    return installed_now
+
+
+INSTALLED_BOOT_PACKAGES = _ensure_packages()
+
+import requests  # noqa: E402
+import webview  # noqa: E402
+
+
+FULL_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ali's Productions Presents CODEX-RETURNS</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<canvas id="bg-canvas"></canvas>
+<div class="ambient-glow"></div>
+
+<div id="boot-splash" class="boot-splash" title="Click to skip boot sequence">
+  <div class="console-window">
+    <div class="console-header">
+      <div class="console-dots">
+        <span class="dot red"></span>
+        <span class="dot gold"></span>
+        <span class="dot green"></span>
+      </div>
+      <span class="console-title">CODEX-RETURNS // BOOT KERNEL</span>
+      <span class="console-hint">CLICK TO SKIP</span>
+    </div>
+    <div class="console-body" id="console-lines"></div>
+    <div class="console-footer">
+      <div class="green-bar-track">
+        <div class="green-bar-fill" id="boot-bar-fill" style="width: 0%;"></div>
+      </div>
+      <div class="console-status-row">
+        <span id="boot-status-text">Initializing runtime...</span>
+        <span id="boot-pct-text">0%</span>
+      </div>
+    </div>
+  </div>
 </div>
-<script id="codex-boot-script">
-(function() {
-    function dismissBoot() {
-        const el = document.getElementById("codex-browser-boot");
-        const st = document.getElementById("codex-boot-style");
-        const sc = document.getElementById("codex-boot-script");
-        if (!el) return;
-        el.classList.add("codex-fade-out");
-        setTimeout(() => {
-            el.remove();
-            if (st) st.remove();
-            if (sc) sc.remove();
-        }, 600);
-    }
-    if (document.readyState === "complete") {
-        setTimeout(dismissBoot, 950);
-    } else {
-        window.addEventListener("load", () => setTimeout(dismissBoot, 950), { once: true });
-        setTimeout(dismissBoot, 2200);
-    }
-})();
-</script>
+
+<div id="welcome-overlay" class="welcome-overlay hidden" aria-live="polite">
+  <div class="welcome-stage">
+    <div class="welcome-kicker">IDENTITY VERIFIED</div>
+    <div class="welcome-headline" id="welcome-overlay-text">Welcome!</div>
+    <div class="welcome-sub">Preparing session...</div>
+    <div class="welcome-bar-track">
+      <div class="welcome-bar-fill" id="welcome-bar-fill"></div>
+    </div>
+  </div>
+</div>
+
+<div id="view-login" class="center-screen view-stage hidden">
+  <div class="auth-card">
+    <div class="auth-top">
+      <span class="status-pill"><span class="pulse-dot"></span>SYS.AUTH // LOCKED</span>
+      <span class="muted-tag">CODEX-RETURNS</span>
+    </div>
+    <div class="presenter">Ali's Productions Presents</div>
+    <h1 class="brand-hero">CODEX-RETURNS</h1>
+    <p class="auth-sub" id="login-sync-status">Checking repository updates...</p>
+
+    <div id="step-name" class="step-pane active-step">
+      <label class="field-label" for="input-name">Registered Name</label>
+      <input class="field-input" id="input-name" type="text" autocomplete="off" placeholder="Enter your registered name" />
+      <button type="button" class="btn-primary" id="btn-next-name">CONTINUE</button>
+    </div>
+
+    <div id="step-password" class="step-pane hidden">
+      <div class="hello-banner" id="hello-greeting">Welcome!</div>
+      <label class="field-label" for="input-password">Password</label>
+      <input class="field-input" id="input-password" type="password" placeholder="Enter password" />
+      <button type="button" class="btn-primary" id="btn-login">SIGN IN</button>
+      <button type="button" class="btn-secondary" id="btn-back-name">CHANGE NAME</button>
+    </div>
+
+    <div class="auth-error" id="login-error"></div>
+  </div>
+</div>
+
+<div id="view-maintenance" class="center-screen view-stage hidden">
+  <div class="auth-card">
+    <div class="auth-top">
+      <span class="status-pill warn"><span class="pulse-dot gold"></span>SYS.STATUS // HOLD</span>
+      <span class="muted-tag">MAINTENANCE</span>
+    </div>
+    <div class="presenter">System Notice</div>
+    <h1 class="brand-hero">MAINTENANCE</h1>
+    <p class="auth-sub" id="maint-message"></p>
+    <p class="maint-eta" id="maint-eta"></p>
+    <button type="button" class="btn-primary hidden" id="btn-bypass-maint">BYPASS AS ADMIN</button>
+    <button type="button" class="btn-secondary" id="btn-maint-logout">SIGN OUT</button>
+  </div>
+</div>
+
+<div id="view-app" class="app-shell view-stage hidden">
+  <header class="top-nav">
+    <div class="brand-block">
+      <span class="brand-presenter">Ali's Productions Presents</span>
+      <span class="brand-title">CODEX-RETURNS</span>
+    </div>
+
+    <nav class="nav-tabs" aria-label="Workspace Tabs">
+      <button type="button" class="nav-tab active" data-tab="home">Home</button>
+      <button type="button" class="nav-tab" data-tab="games">Games</button>
+      <button type="button" class="nav-tab" data-tab="library">Library</button>
+      <button type="button" class="nav-tab" data-tab="activity">Activity</button>
+      <button type="button" class="nav-tab" data-tab="stats">Stats</button>
+      <button type="button" class="nav-tab" data-tab="settings">Settings</button>
+      <button type="button" class="nav-tab admin-only hidden" data-tab="admin">Admin</button>
+    </nav>
+
+    <div class="session-controls">
+      <span class="user-chip" id="user-greeting">Welcome User!</span>
+      <span class="role-badge" id="user-badge">MEMBER</span>
+      <button type="button" class="btn-ghost" id="btn-logout">Sign Out</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="ports-strip">
+      <div class="ports-title">
+        <span class="live-dot"></span>
+        <span>ACTIVE PORTS</span>
+      </div>
+      <div class="ports-list" id="ports-bar">
+        <span class="muted">No active game servers.</span>
+      </div>
+      <button type="button" class="btn-ghost compact" id="btn-stop-all">Stop All</button>
+    </section>
+
+    <section id="tab-home" class="tab-view active">
+      <div class="announcement-banner hidden" id="announcement-box"></div>
+      <div class="quote-panel">
+        <div class="quote-lines" id="quote-text"></div>
+        <div class="quote-meta">
+          <span class="quote-author" id="quote-author"></span>
+          <button type="button" class="btn-ghost compact" id="btn-next-quote">Next Quote</button>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Featured <span>Picks</span></h2>
+          <div class="btn-group">
+            <button type="button" class="btn-ghost compact" id="btn-shuffle-featured">Shuffle</button>
+            <button type="button" class="btn-primary compact" id="btn-go-games">Browse All</button>
+          </div>
+        </div>
+        <div class="cards-grid" id="featured-grid"></div>
+      </div>
+    </section>
+
+    <section id="tab-games" class="tab-view hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Game <span>Catalog</span></h2>
+          <div class="btn-group">
+            <button type="button" class="btn-ghost compact" id="btn-random-game">Random Pick</button>
+            <button type="button" class="btn-ghost compact" id="btn-refresh-games">Sync Catalog</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <input class="field-input search-input" id="search-box" type="search" placeholder="Search by title, tag, or #number (press / to focus)..." />
+          <select class="field-select" id="sort-select">
+            <option value="number-asc">Sort: Catalog #</option>
+            <option value="name-asc">Sort: Name (A-Z)</option>
+            <option value="cached-first">Sort: Cached First</option>
+            <option value="most-played">Sort: Most Played</option>
+            <option value="most-time">Sort: Most Playtime</option>
+          </select>
+        </div>
+        <div class="launch-telemetry" id="launch-telemetry">
+          <div class="telemetry-top">
+            <span class="telemetry-stage" id="launch-stage">Ready — select any game to verify cache or stream.</span>
+            <span class="telemetry-metrics" id="launch-metrics">0%</span>
+          </div>
+          <div class="green-bar-track">
+            <div class="green-bar-fill" id="launch-progress-fill" style="width: 0%;"></div>
+          </div>
+          <div class="telemetry-sub" id="launch-file-info">Idle · Local cache &amp; save snapshots ready</div>
+        </div>
+        <div class="cards-grid" id="games-grid"></div>
+      </div>
+    </section>
+
+    <section id="tab-library" class="tab-view hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Offline <span>Library</span></h2>
+          <div class="btn-group">
+            <span class="meta-pill" id="lib-summary">0 CACHED | 0 B</span>
+            <button type="button" class="btn-ghost compact" id="btn-clear-cache">Clear Cache</button>
+          </div>
+        </div>
+        <p class="muted" style="margin-bottom:0.85rem;">Cached games can launch directly from local storage without internet access.</p>
+        <div class="cards-grid" id="library-grid"></div>
+      </div>
+    </section>
+
+    <section id="tab-activity" class="tab-view hidden">
+      <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">Play <span>Activity</span></h2></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Time</th><th>User</th><th>Game</th><th>Port</th><th>Playtime</th><th>Source</th></tr></thead>
+            <tbody id="activity-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-stats" class="tab-view hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">System &amp; <span>Playtime Stats</span></h2>
+          <button type="button" class="btn-ghost compact" id="btn-refresh-stats">Refresh</button>
+        </div>
+        <div class="stats-grid" id="stats-grid"></div>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="tab-view hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Launcher <span>Settings</span></h2>
+          <button type="button" class="btn-primary compact" id="btn-save-cfg">Save Settings</button>
+        </div>
+        <div class="settings-grid">
+          <div class="field-group">
+            <label class="field-label" for="cfg-assets-repo">Assets Repo URL</label>
+            <input class="field-input" id="cfg-assets-repo" type="text" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="cfg-games-repo">Games Repo URL</label>
+            <input class="field-input" id="cfg-games-repo" type="text" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="cfg-workers">Download Workers (1-64)</label>
+            <input class="field-input" id="cfg-workers" type="number" min="1" max="64" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="cfg-bg-mode">Background Pointer Mode</label>
+            <select class="field-select" id="cfg-bg-mode">
+              <option value="repel">Repel &amp; Deflect</option>
+              <option value="attract">Swirl &amp; Orbit</option>
+              <option value="pulse">Wave &amp; Ripple</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="cfg-bg-density">Particle Density (40-180)</label>
+            <input class="field-input" id="cfg-bg-density" type="number" min="40" max="180" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">Game Boot Overlay</label>
+            <label class="check-row">
+              <input type="checkbox" id="cfg-boot-overlay" />
+              <span>Show CODEX-RETURNS boot screen on launched games</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-admin" class="tab-view hidden">
+      <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">Admin <span>Pop-Up Message Builder</span></h2></div>
+        <div class="settings-grid">
+          <div class="field-group">
+            <label class="field-label" for="msg-target">Target User or ALL</label>
+            <input class="field-input" id="msg-target" type="text" value="ALL" placeholder="ALL or exact username" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="msg-title">Pop-Up Title</label>
+            <input class="field-input" id="msg-title" type="text" placeholder="Notice from Admin" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="msg-buttons">Button Labels (comma-separated)</label>
+            <input class="field-input" id="msg-buttons" type="text" value="Sure" placeholder="e.g. Sure or Got it, Later" />
+          </div>
+        </div>
+        <div class="field-group" style="margin-top:0.85rem;">
+          <label class="field-label" for="msg-body">Message Body</label>
+          <textarea class="field-input" id="msg-body" rows="3" placeholder="Type message to display on target user's screen..."></textarea>
+        </div>
+        <button type="button" class="btn-primary compact" id="btn-gen-msg" style="margin-top:0.85rem;">Next (Generate messages.json Entry)</button>
+        <textarea class="field-input code-box" id="msg-output" rows="8" readonly style="margin-top:0.85rem;"></textarea>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">Admin <span>User Manager (Preserves Existing Users)</span></h2></div>
+        <div class="settings-grid">
+          <div class="field-group">
+            <label class="field-label" for="adm-user-name">User Name</label>
+            <input class="field-input" id="adm-user-name" type="text" placeholder="Username" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="adm-user-pw">Password (leave blank to keep existing)</label>
+            <input class="field-input" id="adm-user-pw" type="password" placeholder="New or unchanged password" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="adm-user-role">Role</label>
+            <select class="field-select" id="adm-user-role">
+              <option value="member">member</option>
+              <option value="admin">admin</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="adm-user-badge">Badge</label>
+            <input class="field-input" id="adm-user-badge" type="text" placeholder="e.g. FOUNDER" />
+          </div>
+        </div>
+        <div class="btn-group" style="margin-top:0.85rem;">
+          <button type="button" class="btn-primary compact" id="btn-save-user">Save User &amp; Build users.b64</button>
+          <button type="button" class="btn-ghost compact" id="btn-reload-users">Reload Users from Cache</button>
+        </div>
+        <div id="adm-users-list" class="muted" style="margin-top:0.85rem;"></div>
+        <textarea class="field-input code-box" id="users-b64-output" rows="5" readonly style="margin-top:0.75rem;"></textarea>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="modal-backdrop" class="modal-backdrop hidden">
+  <div class="modal-card">
+    <div class="modal-kicker" id="modal-kicker">CODEX-RETURNS</div>
+    <h3 class="modal-title" id="modal-title"></h3>
+    <p class="modal-body" id="modal-body"></p>
+    <pre class="modal-code hidden" id="modal-code"></pre>
+    <div class="modal-actions" id="modal-actions"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>
+"""
+
+FULL_UI_CSS = """
+:root {
+  --bg: #000000;
+  --surface: rgba(10, 10, 10, 0.88);
+  --surface-elevated: rgba(14, 14, 14, 0.96);
+  --border: rgba(255, 0, 34, 0.18);
+  --primary: #ff0022;
+  --primary-dark: #cc0019;
+  --primary-light: #ff3355;
+  --text: #f0f0f0;
+  --muted: #888888;
+}
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; min-height: 100vh; overflow-x: hidden; }
+h1, h2, h3, .brand-title, .brand-hero, .welcome-headline, button { font-family: system-ui, -apple-system, sans-serif; letter-spacing: 0.5px; }
+.hidden { display: none !important; }
+#bg-canvas { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; opacity: 0.85; }
+.ambient-glow {
+  position: fixed; inset: 0; z-index: 1; pointer-events: none;
+  background: radial-gradient(circle at 20% 15%, rgba(255, 0, 34, 0.16), transparent 45%),
+              radial-gradient(circle at 82% 84%, rgba(204, 0, 25, 0.12), transparent 48%);
+}
+.boot-splash, .welcome-overlay, .modal-backdrop {
+  position: fixed; inset: 0; z-index: 100; background: rgba(0, 0, 0, 0.92);
+  backdrop-filter: blur(12px); display: flex; align-items: center; justify-content: center; padding: 1.5rem;
+}
+.welcome-overlay { z-index: 90; }
+.modal-backdrop { z-index: 110; }
+.boot-splash.fade-out { opacity: 0; pointer-events: none; transition: opacity 0.4s ease; }
+.console-window, .auth-card, .modal-card {
+  width: 100%; max-width: 640px; background: #070707; border: 1px solid rgba(255, 0, 34, 0.42);
+  border-radius: 6px; overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.9);
+}
+.auth-card, .modal-card { max-width: 480px; padding: 1.8rem; }
+.console-header { background: #0d0d0d; border-bottom: 1px solid var(--border); padding: 0.65rem 1rem; display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }
+.console-dots { display: flex; gap: 0.35rem; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--primary); }
+.console-body { padding: 1rem 1.2rem; min-height: 190px; font-family: Consolas, monospace; font-size: 0.84rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.console-line .ok { color: var(--primary-light); font-weight: 700; }
+.console-footer { padding: 0.8rem 1.2rem; border-top: 1px solid var(--border); }
+.console-status-row { margin-top: 0.4rem; display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }
+.welcome-stage { text-align: center; max-width: 480px; }
+.welcome-headline { font-size: 2.3rem; margin: 0.4rem 0; }
+.welcome-headline span { color: var(--primary); }
+.welcome-bar-track, .green-bar-track { width: 100%; height: 8px; border-radius: 4px; background: rgba(255, 0, 34, 0.15); overflow: hidden; margin-top: 0.8rem; }
+.welcome-bar-fill, .green-bar-fill { height: 100%; background: linear-gradient(90deg, var(--primary-dark), var(--primary), var(--primary-light)); transition: width 0.25s ease; }
+.center-screen { position: relative; z-index: 10; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem; }
+.auth-top { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--muted); margin-bottom: 0.85rem; }
+.status-pill { padding: 0.18rem 0.55rem; border-radius: 999px; background: rgba(255, 0, 34, 0.16); color: var(--primary-light); }
+.presenter { font-size: 0.76rem; letter-spacing: 2px; text-transform: uppercase; color: var(--primary); font-weight: 700; }
+.brand-hero { font-size: 1.9rem; margin: 0.25rem 0 0.5rem; }
+.auth-sub, .muted { color: var(--muted); font-size: 0.9rem; }
+.maint-eta { color: var(--primary-light); margin-top: 0.5rem; font-weight: 600; }
+.hello-banner { margin-top: 0.9rem; padding: 0.6rem 0.85rem; border-radius: 4px; background: rgba(255, 0, 34, 0.14); color: var(--primary-light); font-weight: 700; }
+.field-group { display: flex; flex-direction: column; gap: 0.35rem; }
+.field-label { display: block; margin-top: 0.9rem; margin-bottom: 0.3rem; font-size: 0.78rem; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+.field-group .field-label { margin-top: 0; }
+.field-input, .field-select { width: 100%; padding: 0.62rem 0.8rem; border-radius: 4px; border: 1px solid #262626; background: #050505; color: var(--text); font-size: 0.96rem; }
+.field-input:focus, .field-select:focus { outline: none; border-color: var(--primary); }
+.code-box { font-family: Consolas, monospace; font-size: 0.82rem; }
+button { cursor: pointer; border-radius: 4px; font-weight: 700; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary { width: 100%; margin-top: 1rem; padding: 0.68rem 1rem; border: 1px solid rgba(255, 51, 85, 0.45); background: linear-gradient(135deg, var(--primary-dark), var(--primary)); color: #fff; }
+.btn-secondary { width: 100%; margin-top: 0.5rem; padding: 0.58rem 0.9rem; border: 1px solid #262626; background: transparent; color: var(--muted); }
+.btn-ghost { padding: 0.45rem 0.8rem; border: 1px solid #262626; background: rgba(255, 255, 255, 0.04); color: var(--text); font-size: 0.82rem; }
+.compact { width: auto; margin-top: 0; padding: 0.42rem 0.8rem; font-size: 0.82rem; }
+.auth-error { margin-top: 0.7rem; color: var(--primary-light); min-height: 1.2rem; font-weight: 600; }
+.app-shell { position: relative; z-index: 5; min-height: 100vh; display: flex; flex-direction: column; }
+.top-nav { position: sticky; top: 0; z-index: 30; background: rgba(0, 0, 0, 0.92); border-bottom: 1px solid var(--border); padding: 0.7rem 1.4rem; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.8rem; }
+.brand-block { display: flex; flex-direction: column; }
+.brand-presenter { font-size: 0.65rem; letter-spacing: 2px; text-transform: uppercase; color: var(--primary); font-weight: 700; }
+.brand-title { font-size: 1.1rem; font-weight: 900; }
+.nav-tabs { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.nav-tab { padding: 0.42rem 0.82rem; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 0.84rem; }
+.nav-tab.active { background: var(--primary); color: #000; }
+.session-controls { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; }
+.role-badge, .meta-pill { padding: 0.2rem 0.6rem; border-radius: 999px; background: rgba(255, 0, 34, 0.15); color: var(--primary-light); font-size: 0.74rem; font-weight: 700; }
+.workspace { width: 100%; max-width: 1400px; margin: 0 auto; padding: 1.25rem 1.5rem 2.5rem; display: flex; flex-direction: column; gap: 1rem; }
+.ports-strip, .panel, .quote-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1.15rem 1.3rem; }
+.ports-strip { display: flex; align-items: center; justify-content: space-between; gap: 0.8rem; flex-wrap: wrap; padding: 0.65rem 1rem; }
+.ports-title { display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; font-weight: 700; color: var(--primary-light); }
+.live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--primary); }
+.ports-list { display: flex; flex-wrap: wrap; gap: 0.5rem; flex: 1; }
+.port-tag { padding: 0.2rem 0.6rem; border-radius: 4px; background: rgba(255, 0, 34, 0.14); font-size: 0.8rem; }
+.announcement-banner { padding: 0.7rem 1rem; border-radius: 6px; background: rgba(255, 0, 34, 0.15); border: 1px solid rgba(255, 0, 34, 0.35); color: var(--primary-light); margin-bottom: 1rem; font-weight: 600; }
+.quote-panel { text-align: center; margin-bottom: 1rem; }
+.quote-lines { font-size: 1.15rem; white-space: pre-line; }
+.quote-meta { margin-top: 0.7rem; display: flex; justify-content: center; gap: 0.8rem; align-items: center; }
+.quote-author { color: var(--primary-light); font-weight: 700; font-size: 0.85rem; }
+.panel-header { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.9rem; }
+.panel-title span { color: var(--primary); }
+.btn-group, .toolbar { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.8rem; }
+.search-input { flex: 1; min-width: 220px; }
+.field-select { width: auto; min-width: 180px; }
+.launch-telemetry { background: #070707; border: 1px solid var(--border); border-radius: 6px; padding: 0.8rem 1rem; margin-bottom: 1rem; }
+.telemetry-top, .telemetry-sub { display: flex; justify-content: space-between; gap: 0.75rem; font-size: 0.84rem; color: var(--muted); }
+.telemetry-stage { color: var(--text); font-weight: 600; }
+.cards-grid, .stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 0.95rem; }
+.game-card, .stat-card { background: #080808; border: 1px solid var(--border); border-radius: 6px; padding: 1rem; display: flex; flex-direction: column; justify-content: space-between; gap: 0.7rem; }
+.card-top { display: flex; justify-content: space-between; align-items: center; }
+.game-num { color: var(--primary-light); font-weight: 700; font-size: 0.8rem; }
+.cached-tag { font-size: 0.72rem; padding: 0.12rem 0.5rem; border-radius: 999px; background: rgba(255, 0, 34, 0.16); color: var(--primary-light); }
+.game-title { font-weight: 700; font-size: 1rem; }
+.card-actions { display: flex; gap: 0.45rem; flex-wrap: wrap; }
+.tags-row { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.45rem; }
+.tag-pill { font-size: 0.76rem; padding: 0.1rem 0.45rem; border-radius: 4px; background: rgba(255, 0, 34, 0.1); color: var(--muted); }
+.stat-val { font-size: 1.35rem; font-weight: 900; color: var(--primary); }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.9rem; }
+.check-row { display: flex; align-items: center; gap: 0.5rem; padding-top: 0.4rem; }
+.table-wrap { overflow-x: auto; }
+.data-table { width: 100%; border-collapse: collapse; }
+.data-table th, .data-table td { text-align: left; padding: 0.6rem; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
+.data-table th { color: var(--primary-light); font-size: 0.76rem; text-transform: uppercase; }
+.modal-kicker { font-size: 0.72rem; letter-spacing: 2px; color: var(--primary-light); font-weight: 700; }
+.modal-title { margin-top: 0.3rem; font-size: 1.25rem; }
+.modal-body { margin-top: 0.6rem; color: var(--text); white-space: pre-line; line-height: 1.45; }
+.modal-code { margin-top: 0.75rem; padding: 0.7rem; background: #040404; border: 1px solid var(--border); border-radius: 4px; font-family: Consolas, monospace; font-size: 0.8rem; white-space: pre-wrap; word-break: break-all; }
+.modal-actions { margin-top: 1.1rem; display: flex; justify-content: flex-end; gap: 0.55rem; flex-wrap: wrap; }
+.toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #101010; border: 1px solid rgba(255, 0, 34, 0.5); color: var(--text); padding: 0.6rem 1.1rem; border-radius: 6px; z-index: 120; opacity: 0; pointer-events: none; transition: opacity 0.2s ease; }
+.toast.show { opacity: 1; }
 """
 
 
 def hide_console_window():
-    """Hide the plain Python terminal window on Windows when running as a desktop app."""
     if sys.platform != "win32":
         return
     try:
-        kernel32 = ctypes.windll.kernel32
-        user32 = ctypes.windll.user32
-        hwnd = kernel32.GetConsoleWindow()
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
         if hwnd:
-            user32.ShowWindow(hwnd, 0)
+            ctypes.windll.user32.ShowWindow(hwnd, 0)
     except Exception:
         pass
 
 
-def maximize_app_window(win):
-    """Maximize the desktop window (windowed fullscreen) while keeping title bar controls."""
+def apply_windows_icon(icon_path: Path):
+    if sys.platform != "win32" or not icon_path.is_file():
+        return
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, WINDOW_TITLE)
+        if not hwnd:
+            return
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        hicon = user32.LoadImageW(None, str(icon_path), IMAGE_ICON, 0, 0, LR_LOADFROMFILE)
+        if hicon:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon)
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon)
+    except Exception:
+        pass
+
+
+def maximize_app_window(win, icon_path: Path | None = None):
     try:
         win.maximize()
     except Exception:
         pass
     if sys.platform == "win32":
         try:
-            user32 = ctypes.windll.user32
-            hwnd = user32.FindWindowW(None, "Ali's Productions presents CodeX-Returns")
+            hwnd = ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE)
             if hwnd:
-                user32.ShowWindow(hwnd, 3)
+                ctypes.windll.user32.ShowWindow(hwnd, 3)
         except Exception:
             pass
+        if icon_path:
+            apply_windows_icon(icon_path)
 
 
-def pick_next_quote() -> dict:
-    if not QUOTES:
-        return {"lines": ['"Stay sharp and keep building."'], "author": "CODEX"}
-
-    last_index = None
-    if LAST_QUOTE_PATH.exists():
+def copy_to_clipboard(text: str) -> bool:
+    val = str(text or "")
+    if not val:
+        return False
+    if sys.platform == "win32":
         try:
-            data = json.loads(LAST_QUOTE_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("index"), int):
-                last_index = data["index"]
+            CF_UNICODETEXT = 13
+            GMEM_MOVEABLE = 0x0002
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            if user32.OpenClipboard(None):
+                try:
+                    user32.EmptyClipboard()
+                    data = (val + "\x00").encode("utf-16-le")
+                    hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                    if hmem:
+                        ptr = kernel32.GlobalLock(hmem)
+                        if ptr:
+                            ctypes.memmove(ptr, data, len(data))
+                            kernel32.GlobalUnlock(hmem)
+                            user32.SetClipboardData(CF_UNICODETEXT, hmem)
+                            return True
+                finally:
+                    user32.CloseClipboard()
         except Exception:
             pass
-
-    candidates = list(range(len(QUOTES)))
-    if len(candidates) > 1 and last_index in candidates:
-        candidates.remove(last_index)
-
-    chosen_idx = random.choice(candidates)
     try:
-        LAST_QUOTE_PATH.write_text(json.dumps({"index": chosen_idx}), encoding="utf-8")
-    except Exception:
-        pass
+        import tkinter as tk
 
-    quote_text, author = QUOTES[chosen_idx]
-    lines = quote_text.splitlines() or [quote_text]
-    return {"lines": lines, "author": author}
+        r = tk.Tk()
+        r.withdraw()
+        r.clipboard_clear()
+        r.clipboard_append(val)
+        r.update()
+        r.destroy()
+        return True
+    except Exception:
+        return False
+
+
+def create_salted_password_record(
+    name: str,
+    password: str,
+    role: str = "member",
+    badge: str = "",
+    disabled: bool = False,
+    iterations: int = 200_000,
+) -> dict:
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("User name is required.")
+    if not password:
+        raise ValueError("Password is required.")
+    clean_role = (role or "member").strip().lower()
+    if clean_role not in ("member", "admin"):
+        clean_role = "member"
+    iters = max(50_000, int(iterations or 200_000))
+    salt = os.urandom(16)
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
+    return {
+        "name": clean_name,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "password_hash": derived.hex(),
+        "iterations": iters,
+        "role": clean_role,
+        "badge": (badge or "").strip(),
+        "disabled": bool(disabled),
+    }
+
+
+def verify_salted_password(
+    password: str, salt_b64: str, expected_hash_hex: str, iterations: int = 200_000
+) -> bool:
+    if not password or not salt_b64 or not expected_hash_hex:
+        return False
+    try:
+        salt = base64.b64decode(salt_b64.encode("ascii"))
+        derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(iterations))
+        return hmac.compare_digest(derived.hex(), expected_hash_hex.strip().lower())
+    except Exception:
+        return False
 
 
 def parse_github_repo(repo_url: str) -> tuple[str, str]:
-    cleaned = repo_url.strip().rstrip("/")
+    cleaned = (repo_url or "").strip().rstrip("/")
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
     match = re.search(r"github\.com[:/]([^/]+)/([^/]+)$", cleaned)
@@ -220,24 +699,19 @@ def parse_github_repo(repo_url: str) -> tuple[str, str]:
     parts = cleaned.split("/")
     if len(parts) == 2 and all(parts):
         return parts[0], parts[1]
-    raise ValueError(
-        "Set GITHUB_REPO_URL at the top of codex_returns.py to your GitHub repository URL."
-    )
+    raise ValueError(f"Invalid GitHub repository URL: {repo_url}")
 
 
-def build_session(token: str = "") -> requests.Session:
+def build_session(pool_size: int = MAX_WORKERS) -> requests.Session:
+    workers = max(1, min(64, int(pool_size or MAX_WORKERS)))
     session = requests.Session()
     session.headers.update(
         {
-            "User-Agent": "CodeX-Returns-Launcher/9.0",
+            "User-Agent": "CODEX-RETURNS-Launcher/2.0",
             "Accept": "application/vnd.github+json",
         }
     )
-    if token.strip():
-        session.headers["Authorization"] = f"Bearer {token.strip()}"
-    adapter = requests.adapters.HTTPAdapter(
-        pool_connections=MAX_WORKERS, pool_maxsize=MAX_WORKERS
-    )
+    adapter = requests.adapters.HTTPAdapter(pool_connections=workers, pool_maxsize=workers)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
@@ -252,83 +726,129 @@ def find_free_port(preferred: int | None = None) -> tuple[int, bool]:
                 return preferred, True
             except OSError:
                 pass
-
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1]), False
 
 
-def format_speed(bytes_per_sec: float) -> str:
-    if bytes_per_sec <= 0:
+def format_speed(bps: float) -> str:
+    if bps <= 0:
         return "0.0 KB/s"
-    if bytes_per_sec >= 1024 * 1024:
-        return f"{bytes_per_sec / (1024 * 1024):.2f} MB/s"
-    return f"{bytes_per_sec / 1024:.1f} KB/s"
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.2f} MB/s"
+    return f"{bps / 1024:.1f} KB/s"
 
 
 def format_size(num_bytes: int) -> str:
-    if num_bytes <= 0:
-        return "0 B"
-    if num_bytes < 1024:
-        return f"{num_bytes} B"
-    if num_bytes < 1024 * 1024:
-        return f"{num_bytes / 1024:.1f} KB"
-    if num_bytes < 1024 * 1024 * 1024:
-        return f"{num_bytes / (1024 * 1024):.2f} MB"
-    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+    n = max(0, int(num_bytes or 0))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / (1024 * 1024):.2f} MB"
+    return f"{n / (1024 * 1024 * 1024):.2f} GB"
 
 
-def copy_to_clipboard(text: str) -> bool:
-    if not text:
-        return False
+def format_duration(seconds: float) -> str:
+    sec = max(0, int(round(float(seconds or 0))))
+    hrs, rem = divmod(sec, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins}m {secs}s"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def get_dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
     try:
-        if sys.platform == "win32":
-            proc = subprocess.run(
-                ["clip"], input=text.encode("utf-16le"), capture_output=True, timeout=3
-            )
-            if proc.returncode == 0:
-                return True
-            CF_UNICODETEXT = 13
-            GMEM_MOVEABLE = 0x0002
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            if user32.OpenClipboard(None):
-                try:
-                    user32.EmptyClipboard()
-                    raw = (text + "\x00").encode("utf-16-le")
-                    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
-                    if h_mem:
-                        ptr = kernel32.GlobalLock(h_mem)
-                        if ptr:
-                            ctypes.memmove(ptr, raw, len(raw))
-                            kernel32.GlobalUnlock(h_mem)
-                            user32.SetClipboardData(CF_UNICODETEXT, h_mem)
-                            return True
-                finally:
-                    user32.CloseClipboard()
-            return False
-        elif sys.platform == "darwin":
-            proc = subprocess.run(
-                ["pbcopy"], input=text.encode("utf-8"), capture_output=True, timeout=3
-            )
-            return proc.returncode == 0
-        else:
-            for tool in (["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
-                try:
-                    proc = subprocess.run(
-                        tool, input=text.encode("utf-8"), capture_output=True, timeout=3
-                    )
-                    if proc.returncode == 0:
-                        return True
-                except FileNotFoundError:
-                    continue
+        for p in path.rglob("*"):
+            if p.is_file():
+                total += p.stat().st_size
     except Exception:
         pass
-    return False
+    return total
+
+
+def get_battery_status() -> dict:
+    try:
+        import psutil  # type: ignore
+
+        bat = psutil.sensors_battery()
+        if bat is not None:
+            pct = max(0, min(100, int(round(bat.percent))))
+            charging = bool(bat.power_plugged)
+            return {
+                "percent": pct,
+                "charging": charging,
+                "label": f"{pct}% {'(AC)' if charging else ''}".strip(),
+            }
+    except Exception:
+        pass
+    return {"percent": None, "charging": False, "label": "AC / Desktop"}
+
+
+def get_system_stats(
+    active_servers_count: int,
+    cached_games_count: int,
+    launcher_uptime_sec: float,
+    total_playtime_sec: float,
+    total_launches: int,
+) -> dict:
+    now = datetime.now()
+    bat = get_battery_status()
+    cpu_percent = None
+    cpu_cores = os.cpu_count() or 1
+    ram_used_str = "N/A"
+    ram_total_str = "N/A"
+    ram_percent = None
+    proc_mem_str = "N/A"
+    proc_threads = threading.active_count()
+
+    try:
+        import psutil  # type: ignore
+
+        cpu_percent = round(float(psutil.cpu_percent(interval=0.05)), 1)
+        cpu_cores = psutil.cpu_count(logical=True) or cpu_cores
+        vm = psutil.virtual_memory()
+        ram_percent = round(float(vm.percent), 1)
+        ram_used_str = format_size(int(vm.used))
+        ram_total_str = format_size(int(vm.total))
+        proc = psutil.Process(os.getpid())
+        proc_mem_str = format_size(int(proc.memory_info().rss))
+        proc_threads = int(proc.num_threads())
+    except Exception:
+        pass
+
+    return {
+        "time": now.strftime("%I:%M:%S %p"),
+        "date": now.strftime("%a, %b %d, %Y"),
+        "battery": bat,
+        "os": f"{platform.system()} {platform.release()}",
+        "arch": platform.machine() or "Unknown",
+        "python": platform.python_version(),
+        "cpu_percent": cpu_percent,
+        "cpu_cores": cpu_cores,
+        "ram_percent": ram_percent,
+        "ram_used": ram_used_str,
+        "ram_total": ram_total_str,
+        "cache_size": format_size(get_dir_size_bytes(CACHE_DIR)),
+        "cached_games": cached_games_count,
+        "active_servers": active_servers_count,
+        "proc_mem": proc_mem_str,
+        "proc_threads": proc_threads,
+        "pid": os.getpid(),
+        "uptime": format_duration(launcher_uptime_sec),
+        "total_playtime_label": format_duration(total_playtime_sec),
+        "total_launches": int(total_launches),
+    }
 
 
 def _parse_lfs_pointer(data: bytes) -> tuple[str, int] | None:
-    """Return (oid, size) if bytes represent a Git LFS v1 pointer file, else None."""
     if not data or len(data) > 2048 or b"https://git-lfs.github.com/spec/v1" not in data:
         return None
     text = data.decode("utf-8", errors="ignore")
@@ -342,36 +862,72 @@ def _parse_lfs_pointer(data: bytes) -> tuple[str, int] | None:
 def _resolve_lfs_download_url(
     session: requests.Session, owner: str, repo: str, oid: str, size: int
 ) -> str:
-    """Resolve real binary download URL from GitHub's Git LFS Batch API."""
     batch_url = f"https://github.com/{quote(owner)}/{quote(repo)}.git/info/lfs/objects/batch"
     payload = {
         "operation": "download",
         "transfers": ["basic"],
         "objects": [{"oid": oid, "size": size}],
     }
-    headers = {
-        "Accept": "application/vnd.git-lfs+json",
-        "Content-Type": "application/vnd.git-lfs+json",
-    }
-    if "Authorization" in session.headers:
-        headers["Authorization"] = session.headers["Authorization"]
-    resp = session.post(batch_url, json=payload, headers=headers, timeout=30)
+    resp = session.post(
+        batch_url,
+        json=payload,
+        headers={
+            "Accept": "application/vnd.git-lfs+json",
+            "Content-Type": "application/vnd.git-lfs+json",
+        },
+        timeout=30,
+    )
     resp.raise_for_status()
-    body = resp.json()
-    objects = body.get("objects") or []
-    if not objects:
-        raise RuntimeError(f"Git LFS returned no object entry for {oid[:12]}...")
-    obj = objects[0]
-    if "error" in obj:
-        err_msg = obj["error"].get("message", "Unknown Git LFS error")
-        raise RuntimeError(f"Git LFS object error: {err_msg}")
-    href = ((obj.get("actions") or {}).get("download") or {}).get("href")
+    objs = resp.json().get("objects") or []
+    if not objs or "error" in objs[0]:
+        raise RuntimeError(f"Git LFS error for {oid[:12]}")
+    href = ((objs[0].get("actions") or {}).get("download") or {}).get("href")
     if not href:
-        raise RuntimeError(f"Git LFS download URL missing for {oid[:12]}...")
+        raise RuntimeError(f"Missing Git LFS download href for {oid[:12]}")
     return href
 
 
+def build_boot_snippet(enabled: bool = True) -> str:
+    if not enabled:
+        return ""
+    return """
+<!-- CODEX-RETURNS GAME BOOT OVERLAY -->
+<style id="codex-boot-style">
+#codex-browser-boot {
+    position: fixed; inset: 0; z-index: 2147483647;
+    background: radial-gradient(circle at center, #1c0206 0%, #000000 78%);
+    color: #f5f5f5; font-family: system-ui, -apple-system, sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+    transition: opacity 0.45s ease;
+}
+#codex-browser-boot.fade-out { opacity: 0; pointer-events: none; }
+.cx-sub { font-size: 12px; letter-spacing: 3px; text-transform: uppercase; color: #ff3355; }
+.cx-logo { font-size: clamp(28px, 6vw, 56px); font-weight: 900; letter-spacing: 3px; color: #ff0022; }
+</style>
+<div id="codex-browser-boot">
+    <div class="cx-sub">Ali's Productions Presents</div>
+    <div class="cx-logo">CODEX-RETURNS</div>
+</div>
+<script id="codex-boot-script">
+(function() {
+    function done() {
+        const el = document.getElementById("codex-browser-boot");
+        const st = document.getElementById("codex-boot-style");
+        const sc = document.getElementById("codex-boot-script");
+        if (!el) return;
+        el.classList.add("fade-out");
+        setTimeout(() => { el.remove(); st && st.remove(); sc && sc.remove(); }, 480);
+    }
+    if (document.readyState === "complete") setTimeout(done, 700);
+    else window.addEventListener("load", () => setTimeout(done, 700), { once: true });
+})();
+</script>
+"""
+
+
 class GameBootHTTPHandler(SimpleHTTPRequestHandler):
+    boot_enabled = True
+
     def log_message(self, format, *args):
         pass
 
@@ -381,25 +937,23 @@ class GameBootHTTPHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        clean_path = parsed.path
-        if clean_path in ("", "/"):
-            clean_path = "/index.html"
+        clean_path = "/index.html" if parsed.path in ("", "/") else parsed.path
+        fs_path = Path(self.translate_path(clean_path)).resolve()
+        root_dir = Path(self.directory).resolve()
+        if not str(fs_path).startswith(str(root_dir)):
+            self.send_error(403)
+            return
 
-        fs_path = Path(self.translate_path(clean_path))
         if fs_path.is_file() and fs_path.suffix.lower() in (".html", ".htm"):
             try:
                 raw = fs_path.read_text(encoding="utf-8", errors="replace")
-                if "codex-browser-boot" not in raw:
-                    if "<body" in raw.lower():
-                        raw = re.sub(
-                            r"(<body[^>]*>)",
-                            r"\1" + BROWSER_INTRO_SNIPPET,
-                            raw,
-                            count=1,
-                            flags=re.IGNORECASE,
-                        )
-                    else:
-                        raw = BROWSER_INTRO_SNIPPET + raw
+                snippet = build_boot_snippet(self.boot_enabled)
+                if snippet and "codex-browser-boot" not in raw:
+                    raw = (
+                        re.sub(r"(<body[^>]*>)", r"\1" + snippet, raw, count=1, flags=re.IGNORECASE)
+                        if "<body" in raw.lower()
+                        else snippet + raw
+                    )
                 encoded = raw.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -418,2408 +972,1468 @@ class QuietUIHandler(SimpleHTTPRequestHandler):
         pass
 
 
-HTML_PAGE = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Ali's Productions presents CodeX-Returns</title>
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Audiowide&family=Rajdhani:wght@400;500;600;700&display=swap" rel="stylesheet" />
-<style>
-:root {
-    --primary: #ff0022;
-    --primary-dark: #a80016;
-    --primary-light: #ff2e4c;
-    --gold: #d4af37;
-    --gold-subtle: rgba(212, 175, 55, 0.28);
-    --green: #22ff66;
-    --green-dark: #00b844;
-    --green-glow: 0 0 14px rgba(34, 255, 102, 0.72);
-    --dark: #070708;
-    --darker: #000000;
-    --panel: rgba(10, 10, 11, 0.92);
-    --card-top: #13080a;
-    --card-bottom: #050506;
-    --text: #f4f4f6;
-    --text-muted: #969298;
-    --glow-red: 0 0 18px rgba(255, 0, 34, 0.45);
-    --glow-red-strong: 0 0 28px rgba(255, 0, 34, 0.68);
-}
-
-*, *::before, *::after {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-}
-
-body {
-    background-color: var(--darker);
-    color: var(--text);
-    font-family: 'Rajdhani', sans-serif;
-    min-height: 100vh;
-    display: flex;
-    flex-direction: column;
-    overflow-x: hidden;
-    line-height: 1.55;
-}
-
-h1, h2, h3, h4, h5, h6 {
-    font-family: 'Audiowide', cursive;
-    font-weight: 400;
-    letter-spacing: 1.2px;
-}
-
-::-webkit-scrollbar {
-    width: 7px;
-}
-::-webkit-scrollbar-track {
-    background: var(--darker);
-}
-::-webkit-scrollbar-thumb {
-    background: linear-gradient(180deg, var(--primary-dark), var(--primary));
-    border-radius: 4px;
-}
-
-@keyframes pulse {
-    0%, 100% { transform: scale(1); }
-    50% { transform: scale(1.025); }
-}
-
-@keyframes fadeIn {
-    from { opacity: 0; transform: translateY(8px); }
-    to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes rotateGradient {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
-}
-
-@keyframes shimmerBar {
-    0% { background-position: -200% 0; }
-    100% { background-position: 200% 0; }
-}
-
-@keyframes bootSweep {
-    0% { left: -45%; }
-    100% { left: 115%; }
-}
-
-.bg-radial {
-    position: fixed;
-    inset: 0;
-    background:
-        radial-gradient(circle at 22% 14%, rgba(255, 0, 34, 0.18), transparent 46%),
-        radial-gradient(circle at 80% 80%, rgba(255, 0, 34, 0.1), transparent 50%),
-        var(--darker);
-    pointer-events: none;
-    z-index: 0;
-}
-
-.bg-grid {
-    position: fixed;
-    inset: 0;
-    background-image:
-        linear-gradient(rgba(255, 0, 34, 0.05) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(255, 0, 34, 0.05) 1px, transparent 1px);
-    background-size: 32px 32px;
-    pointer-events: none;
-    z-index: 1;
-}
-
-/* Console Startup Splash (No quotes at startup) */
-#splash {
-    position: fixed;
-    inset: 0;
-    z-index: 60;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 2rem;
-    background: radial-gradient(circle at center, rgba(255, 0, 34, 0.2), #000000 80%);
-    transition: opacity 0.45s ease, transform 0.45s ease;
-}
-
-#splash.fade-out {
-    opacity: 0;
-    transform: scale(1.025);
-    pointer-events: none;
-}
-
-.console-splash-shell {
-    width: 100%;
-    max-width: 760px;
-    background: linear-gradient(155deg, rgba(16, 8, 10, 0.97), rgba(3, 3, 4, 0.99));
-    border: 1px solid rgba(255, 0, 34, 0.48);
-    border-radius: 6px;
-    padding: 2.6rem 2.4rem;
-    position: relative;
-    overflow: hidden;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.95), var(--glow-red-strong);
-    animation: fadeIn 0.4s ease-out;
-}
-
-.console-splash-shell::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 3px;
-    background: linear-gradient(90deg, var(--primary-dark), var(--primary), var(--gold));
-}
-
-.console-splash-shell::after {
-    content: '';
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 32%;
-    background: linear-gradient(90deg, transparent, rgba(255, 0, 34, 0.09), transparent);
-    animation: bootSweep 2.1s linear infinite;
-    pointer-events: none;
-}
-
-.console-top-bar {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.75rem;
-    letter-spacing: 2px;
-    color: var(--primary-light);
-    margin-bottom: 1.4rem;
-}
-
-.console-led-group {
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
-}
-
-.console-led {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--primary);
-    box-shadow: 0 0 8px var(--primary);
-}
-
-.console-led.gold {
-    background: var(--gold);
-    box-shadow: 0 0 8px var(--gold);
-}
-
-.console-led.green {
-    background: var(--green);
-    box-shadow: 0 0 8px var(--green);
-}
-
-.splash-presenter {
-    text-align: center;
-    font-size: 0.98rem;
-    font-weight: 700;
-    letter-spacing: 3.5px;
-    text-transform: uppercase;
-    color: var(--gold);
-    margin-bottom: 0.4rem;
-}
-
-.splash-console-title {
-    text-align: center;
-    font-size: clamp(2.2rem, 5.2vw, 3.6rem);
-    color: var(--primary);
-    text-shadow: 0 0 14px rgba(255, 0, 34, 0.85);
-    animation: pulse 2.4s infinite ease-in-out;
-    margin-bottom: 0.35rem;
-}
-
-.splash-console-sub {
-    text-align: center;
-    color: var(--text-muted);
-    font-size: 0.98rem;
-    letter-spacing: 2px;
-    margin-bottom: 1.6rem;
-}
-
-.boot-diag-box {
-    background: rgba(0, 0, 0, 0.8);
-    border: 1px solid rgba(255, 0, 34, 0.24);
-    border-radius: 5px;
-    padding: 1rem 1.2rem;
-    margin-bottom: 1.4rem;
-    font-size: 0.98rem;
-}
-
-.boot-diag-line {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 0.22rem 0;
-    color: var(--text-muted);
-}
-
-.boot-diag-line strong {
-    color: var(--text);
-    font-family: 'Audiowide', cursive;
-    font-size: 0.76rem;
-}
-
-.boot-diag-line span.ok {
-    color: var(--primary-light);
-    font-weight: 700;
-    letter-spacing: 1px;
-}
-
-.boot-gauge-wrap {
-    margin-bottom: 1.2rem;
-}
-
-.boot-gauge-meta {
-    display: flex;
-    justify-content: space-between;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.82rem;
-    margin-bottom: 0.45rem;
-}
-
-.boot-gauge-label {
-    color: var(--text);
-}
-
-.boot-gauge-pct {
-    color: var(--primary-light);
-}
-
-.boot-gauge-track {
-    width: 100%;
-    height: 10px;
-    background: #0b0708;
-    border-radius: 999px;
-    overflow: hidden;
-    border: 1px solid rgba(255, 0, 34, 0.38);
-}
-
-.boot-gauge-fill {
-    height: 100%;
-    width: 0%;
-    background: linear-gradient(90deg, var(--primary-dark), var(--primary), var(--primary-light));
-    transition: width 0.16s ease;
-    box-shadow: 0 0 12px rgba(255, 0, 34, 0.65);
-}
-
-.splash-actions {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 1rem;
-    flex-wrap: wrap;
-}
-
-.splash-status-text {
-    color: var(--text-muted);
-    font-size: 0.95rem;
-    font-weight: 600;
-}
-
-.enter-console-btn {
-    background: linear-gradient(135deg, var(--primary-dark), var(--primary));
-    color: #ffffff;
-    border: 1px solid rgba(255, 0, 34, 0.65);
-    border-radius: 4px;
-    padding: 0.55rem 1.2rem;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.76rem;
-    letter-spacing: 1px;
-    cursor: pointer;
-    font-weight: 700;
-    transition: transform 0.2s ease, box-shadow 0.2s ease;
-}
-
-.enter-console-btn:hover {
-    transform: translateY(-2px);
-    box-shadow: var(--glow-red);
-}
-
-/* Header, Active Ports Top Bar & Main Layout */
-header {
-    background: rgba(0, 0, 0, 0.95);
-    backdrop-filter: blur(12px);
-    padding: 0.85rem 2rem;
-    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.92), var(--glow-red);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    text-align: center;
-    position: sticky;
-    top: 0;
-    z-index: 40;
-    border-bottom: 1px solid rgba(255, 0, 34, 0.3);
-}
-
-header .presenter-line {
-    font-size: 0.78rem;
-    font-weight: 700;
-    letter-spacing: 3.2px;
-    text-transform: uppercase;
-    color: var(--gold);
-    margin-bottom: 0.1rem;
-}
-
-header .main-title {
-    font-size: 2.1rem;
-    color: var(--primary);
-    text-shadow: 0 0 10px rgba(255, 0, 34, 0.85);
-}
-
-main {
-    flex: 1;
-    padding: 1.4rem 2rem 2.2rem;
-    max-width: 1440px;
-    margin: 0 auto;
-    width: 100%;
-    position: relative;
-    z-index: 5;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    animation: fadeIn 0.6s ease-out;
-}
-
-.active-ports-bar {
-    width: 100%;
-    background: linear-gradient(135deg, rgba(16, 7, 9, 0.95), rgba(5, 5, 6, 0.98));
-    border: 1px solid rgba(255, 0, 34, 0.36);
-    border-radius: 6px;
-    padding: 0.72rem 1.2rem;
-    margin-bottom: 1.15rem;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.9rem;
-    flex-wrap: wrap;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.8);
-}
-
-.active-ports-title {
-    font-family: 'Audiowide', cursive;
-    font-size: 0.8rem;
-    color: var(--primary-light);
-    letter-spacing: 1.4px;
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-}
-
-.active-ports-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--primary);
-    box-shadow: 0 0 8px var(--primary);
-}
-
-.active-ports-list {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 0.6rem;
-}
-
-.active-ports-empty {
-    color: var(--text-muted);
-    font-size: 0.92rem;
-}
-
-.port-pill-group {
-    display: inline-flex;
-    align-items: stretch;
-    background: rgba(255, 0, 34, 0.12);
-    border: 1px solid rgba(255, 0, 34, 0.45);
-    border-radius: 4px;
-    overflow: hidden;
-    transition: border-color 0.2s ease, box-shadow 0.2s ease;
-}
-
-.port-pill-group:hover {
-    border-color: var(--primary-light);
-    box-shadow: var(--glow-red);
-}
-
-.port-pill-copy {
-    background: transparent;
-    border: none;
-    color: var(--text);
-    padding: 0.34rem 0.72rem;
-    font-family: 'Rajdhani', sans-serif;
-    font-size: 0.94rem;
-    font-weight: 700;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-    transition: background 0.2s ease;
-}
-
-.port-pill-copy strong {
-    font-family: 'Audiowide', cursive;
-    font-size: 0.75rem;
-    color: var(--gold);
-}
-
-.port-pill-copy:hover {
-    background: rgba(255, 0, 34, 0.22);
-}
-
-.port-pill-stop {
-    background: rgba(255, 0, 34, 0.28);
-    border: none;
-    border-left: 1px solid rgba(255, 0, 34, 0.45);
-    color: #ffffff;
-    padding: 0.34rem 0.62rem;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.68rem;
-    letter-spacing: 0.6px;
-    cursor: pointer;
-    transition: background 0.2s ease;
-}
-
-.port-pill-stop:hover {
-    background: var(--primary);
-    color: #ffffff;
-}
-
-.quote-banner {
-    width: 100%;
-    background: linear-gradient(135deg, rgba(16, 7, 9, 0.95), rgba(6, 6, 7, 0.97));
-    border: 1px solid rgba(255, 0, 34, 0.34);
-    border-radius: 6px;
-    padding: 1.15rem 1.5rem;
-    margin-bottom: 1.3rem;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    position: relative;
-    overflow: hidden;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.8);
-}
-
-.quote-banner::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 3px;
-    background: linear-gradient(90deg, var(--primary-dark), var(--primary), var(--gold));
-}
-
-.quote-lines {
-    font-family: 'Rajdhani', sans-serif;
-    font-size: 1.28rem;
-    font-weight: 700;
-    color: var(--text);
-    line-height: 1.45;
-}
-
-.quote-line {
-    display: block;
-}
-
-.quote-footer-bar {
-    width: 100%;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    gap: 1rem;
-    margin-top: 0.65rem;
-    flex-wrap: wrap;
-}
-
-.quote-author {
-    font-family: 'Audiowide', cursive;
-    font-size: 0.86rem;
-    color: var(--gold);
-    letter-spacing: 2.5px;
-}
-
-.cycle-quote-btn {
-    background: rgba(255, 0, 34, 0.14);
-    color: var(--primary-light);
-    border: 1px solid rgba(255, 0, 34, 0.45);
-    border-radius: 4px;
-    padding: 0.34rem 0.85rem;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.7rem;
-    letter-spacing: 1px;
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.cycle-quote-btn:hover:not(:disabled) {
-    background: var(--primary);
-    color: #ffffff;
-    box-shadow: var(--glow-red);
-    transform: translateY(-1px);
-}
-
-.cycle-quote-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-}
-
-.content {
-    width: 100%;
-    background: var(--panel);
-    backdrop-filter: blur(12px);
-    padding: 2rem;
-    border-radius: 6px;
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.85), var(--glow-red);
-    border: 1px solid rgba(255, 0, 34, 0.28);
-    position: relative;
-    overflow: hidden;
-}
-
-.content::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 3px;
-    background: linear-gradient(90deg, var(--primary-dark), var(--primary), var(--gold));
-}
-
-.controls-top {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    align-items: center;
-    gap: 0.95rem;
-    margin-bottom: 1.2rem;
-}
-
-.num-input-group {
-    display: flex;
-    align-items: center;
-    gap: 0.65rem;
-    background: rgba(0, 0, 0, 0.88);
-    border: 1px solid rgba(255, 0, 34, 0.5);
-    border-radius: 5px;
-    padding: 0.35rem 0.9rem;
-    box-shadow: 0 0 12px rgba(255, 0, 34, 0.16);
-}
-
-.num-input-group label {
-    font-family: 'Audiowide', cursive;
-    color: var(--primary-light);
-    font-size: 0.98rem;
-}
-
-#game-num-input {
-    width: 96px;
-    background: transparent;
-    border: none;
-    color: var(--text);
-    font-family: 'Audiowide', cursive;
-    font-size: 1.2rem;
-    text-align: center;
-    padding: 0.3rem;
-}
-
-#game-num-input:focus {
-    outline: none;
-}
-
-.action-btn {
-    background: linear-gradient(135deg, var(--primary-dark), var(--primary));
-    color: #ffffff;
-    border: 1px solid rgba(255, 0, 34, 0.65);
-    padding: 0.78rem 1.55rem;
-    border-radius: 4px;
-    cursor: pointer;
-    font-weight: bold;
-    font-family: 'Audiowide', cursive;
-    letter-spacing: 1px;
-    font-size: 0.86rem;
-    transition: all 0.25s ease;
-    box-shadow: 0 6px 18px rgba(255, 0, 34, 0.36);
-}
-
-.action-btn:hover:not(:disabled) {
-    background: linear-gradient(135deg, var(--primary), var(--primary-light));
-    transform: translateY(-2px);
-    box-shadow: 0 8px 24px rgba(255, 0, 34, 0.65);
-}
-
-.action-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-}
-
-.secondary-btn {
-    background: rgba(255, 0, 34, 0.08);
-    color: var(--text);
-    border: 1px solid rgba(255, 0, 34, 0.42);
-    box-shadow: none;
-}
-
-.secondary-btn:hover:not(:disabled) {
-    background: rgba(255, 0, 34, 0.24);
-    color: #ffffff;
-    border-color: var(--primary);
-    box-shadow: var(--glow-red);
-}
-
-.controls-sub {
-    display: flex;
-    justify-content: center;
-    margin-bottom: 1.3rem;
-}
-
-.controls-sub.hidden {
-    display: none;
-}
-
-.search-bar {
-    display: flex;
-    align-items: center;
-    background: rgba(0, 0, 0, 0.88);
-    border: 1px solid rgba(255, 0, 34, 0.36);
-    border-radius: 5px;
-    padding: 0.35rem 0.9rem;
-    width: 100%;
-    max-width: 540px;
-    transition: all 0.25s ease;
-}
-
-.search-bar:focus-within {
-    border-color: var(--primary);
-    box-shadow: var(--glow-red);
-}
-
-.search-bar input {
-    background: transparent;
-    border: none;
-    color: var(--text);
-    font-family: 'Rajdhani', sans-serif;
-    font-size: 1.08rem;
-    width: 100%;
-    padding: 0.35rem 0;
-}
-
-.search-bar input:focus {
-    outline: none;
-}
-
-.clear-search-btn {
-    background: transparent;
-    border: none;
-    color: var(--text-muted);
-    cursor: pointer;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.75rem;
-    padding: 0.25rem 0.5rem;
-    display: none;
-}
-
-.clear-search-btn:hover {
-    color: var(--primary);
-}
-
-/* Focused Game Loading Page */
-.launch-panel {
-    display: none;
-    width: 100%;
-    max-width: 880px;
-    margin: 0 auto 1.4rem;
-    padding: 1.6rem 1.75rem;
-    background: linear-gradient(155deg, rgba(16, 8, 10, 0.98), rgba(3, 3, 4, 0.99));
-    border: 1px solid rgba(255, 0, 34, 0.45);
-    border-radius: 6px;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.9), var(--glow-red);
-    animation: fadeIn 0.28s ease-out;
-}
-
-.launch-panel.active {
-    display: block;
-}
-
-.launch-top-meta {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 1rem;
-    flex-wrap: wrap;
-    padding-bottom: 0.85rem;
-    margin-bottom: 0.95rem;
-    border-bottom: 1px solid rgba(255, 0, 34, 0.22);
-}
-
-.launch-game-heading {
-    font-family: 'Audiowide', cursive;
-    font-size: 1.15rem;
-    color: var(--text);
-}
-
-.launch-game-heading span {
-    color: var(--gold);
-}
-
-.launch-page-controls {
-    display: flex;
-    align-items: center;
-    gap: 0.65rem;
-    flex-wrap: wrap;
-}
-
-.force-toggle-btn {
-    background: rgba(255, 255, 255, 0.03);
-    color: var(--text-muted);
-    border: 1px solid rgba(255, 0, 34, 0.35);
-    border-radius: 4px;
-    padding: 0.46rem 0.85rem;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.7rem;
-    letter-spacing: 0.8px;
-    cursor: pointer;
-    transition: all 0.2s ease;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-}
-
-.force-toggle-btn .toggle-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #4a4a52;
-    transition: background 0.2s ease, box-shadow 0.2s ease;
-}
-
-.force-toggle-btn:hover:not(:disabled) {
-    border-color: var(--primary-light);
-    color: var(--text);
-}
-
-.force-toggle-btn.active {
-    background: rgba(255, 0, 34, 0.22);
-    border-color: var(--primary);
-    color: #ffffff;
-    box-shadow: var(--glow-red);
-}
-
-.force-toggle-btn.active .toggle-dot {
-    background: var(--primary);
-    box-shadow: 0 0 8px var(--primary);
-}
-
-.force-toggle-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-}
-
-.back-grid-btn {
-    background: rgba(255, 255, 255, 0.04);
-    color: var(--text);
-    border: 1px solid rgba(255, 0, 34, 0.35);
-    border-radius: 4px;
-    padding: 0.46rem 0.85rem;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.7rem;
-    letter-spacing: 0.8px;
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.back-grid-btn:hover:not(:disabled) {
-    background: rgba(255, 0, 34, 0.2);
-    border-color: var(--primary);
-}
-
-.back-grid-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-}
-
-.launch-header-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 1rem;
-    margin-bottom: 0.4rem;
-    flex-wrap: wrap;
-}
-
-.launch-stage {
-    font-family: 'Audiowide', cursive;
-    font-size: 0.96rem;
-    color: var(--primary-light);
-}
-
-.launch-percent-green {
-    font-family: 'Audiowide', cursive;
-    font-size: 1.25rem;
-    color: var(--green);
-    text-shadow: var(--green-glow);
-}
-
-.launch-detail {
-    font-size: 1.02rem;
-    color: var(--text);
-    margin-bottom: 0.85rem;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.progress-track {
-    width: 100%;
-    height: 16px;
-    background: #070a08;
-    border: 1px solid rgba(34, 255, 102, 0.45);
-    border-radius: 4px;
-    overflow: hidden;
-}
-
-.progress-fill-green {
-    height: 100%;
-    width: 0%;
-    background: linear-gradient(90deg, var(--green-dark), var(--green), #8affb2, var(--green));
-    background-size: 200% 100%;
-    box-shadow: var(--green-glow);
-    transition: width 0.14s ease-out;
-    animation: shimmerBar 1.35s linear infinite;
-}
-
-.launch-footer-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-top: 0.6rem;
-    gap: 1rem;
-    flex-wrap: wrap;
-}
-
-.launch-speed {
-    font-family: 'Audiowide', cursive;
-    font-size: 0.9rem;
-    color: var(--green);
-}
-
-.launch-submeta {
-    color: var(--text-muted);
-    font-size: 0.94rem;
-}
-
-.ready-action-area {
-    display: none;
-    margin-top: 1.15rem;
-    padding-top: 1.05rem;
-    border-top: 1px solid rgba(255, 0, 34, 0.25);
-}
-
-.ready-action-area.visible {
-    display: block;
-    animation: fadeIn 0.25s ease-out;
-}
-
-.ready-btn-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 1rem;
-    flex-wrap: wrap;
-}
-
-.complete-action-btn {
-    background: linear-gradient(135deg, var(--primary-dark), var(--primary));
-    color: #ffffff;
-    border: 1px solid rgba(212, 175, 55, 0.55);
-    border-radius: 4px;
-    padding: 0.72rem 1.35rem;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.8rem;
-    letter-spacing: 1px;
-    cursor: pointer;
-    box-shadow: 0 6px 20px rgba(255, 0, 34, 0.45);
-    transition: transform 0.2s ease, box-shadow 0.2s ease;
-}
-
-.complete-action-btn:hover {
-    background: linear-gradient(135deg, var(--primary), var(--primary-light));
-    transform: translateY(-2px);
-    box-shadow: var(--glow-red-strong);
-}
-
-.port-guide-box {
-    display: none;
-    margin-top: 0.95rem;
-    padding: 1rem 1.15rem;
-    background: rgba(0, 0, 0, 0.92);
-    border: 1px solid rgba(255, 0, 34, 0.45);
-    border-radius: 5px;
-}
-
-.port-guide-box.active {
-    display: block;
-}
-
-.port-url-code {
-    display: inline-block;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.9rem;
-    color: var(--gold);
-    background: rgba(255, 0, 34, 0.08);
-    border: 1px solid rgba(255, 0, 34, 0.35);
-    padding: 0.45rem 0.75rem;
-    border-radius: 4px;
-    word-break: break-all;
-    margin-bottom: 0.65rem;
-}
-
-.port-steps-list {
-    list-style: none;
-    font-size: 0.98rem;
-    color: var(--text);
-    display: grid;
-    gap: 0.25rem;
-}
-
-.port-steps-list li span.step-badge {
-    color: var(--primary-light);
-    font-weight: 700;
-    margin-right: 0.35rem;
-}
-
-.port-steps-list li kbd {
-    background: rgba(255, 0, 34, 0.14);
-    border: 1px solid rgba(255, 0, 34, 0.4);
-    border-radius: 3px;
-    padding: 0.05rem 0.38rem;
-    font-family: 'Audiowide', cursive;
-    font-size: 0.74rem;
-    color: var(--text);
-}
-
-#status-msg {
-    text-align: center;
-    color: var(--primary-light);
-    font-weight: 600;
-    font-size: 1.02rem;
-    margin-bottom: 1.3rem;
-    min-height: 1.5rem;
-}
-
-/* Games Grid & Cards */
-.games-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(275px, 1fr));
-    gap: 1.5rem;
-    width: 100%;
-}
-
-.games-grid.hidden {
-    display: none;
-}
-
-.game-card {
-    background: linear-gradient(155deg, var(--card-top), var(--card-bottom));
-    border-radius: 6px;
-    padding: 1.45rem;
-    text-align: center;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.8);
-    transition: all 0.28s ease;
-    position: relative;
-    overflow: hidden;
-    border: 1px solid rgba(255, 0, 34, 0.22);
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    min-height: 215px;
-    animation: fadeIn 0.42s ease-out both;
-}
-
-.game-card::before {
-    content: '';
-    position: absolute;
-    top: -55%;
-    left: -55%;
-    width: 210%;
-    height: 210%;
-    background: linear-gradient(
-        to bottom right,
-        transparent,
-        rgba(255, 0, 34, 0.11),
-        rgba(212, 175, 55, 0.04),
-        transparent
-    );
-    transform: rotate(30deg);
-    z-index: 1;
-    opacity: 0;
-    pointer-events: none;
-}
-
-.game-card:hover {
-    transform: translateY(-7px);
-    box-shadow: 0 16px 32px rgba(0, 0, 0, 0.9), var(--glow-red);
-    border-color: var(--primary);
-}
-
-.game-card:hover::before {
-    opacity: 1;
-    animation: rotateGradient 9s linear infinite;
-}
-
-.game-num {
-    font-family: 'Audiowide', cursive;
-    font-size: 0.84rem;
-    color: var(--primary-light);
-    z-index: 2;
-    margin-bottom: 0.3rem;
-}
-
-.game-card h3 {
-    color: var(--text);
-    margin-bottom: 0.65rem;
-    font-size: 1.28rem;
-    position: relative;
-    display: inline-block;
-    z-index: 2;
-    word-break: break-word;
-}
-
-.game-card h3::after {
-    content: '';
-    position: absolute;
-    bottom: -5px;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 42px;
-    height: 2px;
-    background: linear-gradient(90deg, var(--primary), var(--gold));
-    border-radius: 2px;
-    transition: width 0.25s ease;
-}
-
-.game-card:hover h3::after {
-    width: 82px;
-}
-
-.game-meta-pills {
-    display: flex;
-    justify-content: center;
-    flex-wrap: wrap;
-    gap: 0.45rem;
-    z-index: 2;
-    margin: 0.55rem 0 0.5rem;
-}
-
-.meta-pill {
-    font-size: 0.82rem;
-    font-weight: 700;
-    padding: 0.16rem 0.55rem;
-    border-radius: 999px;
-    background: rgba(255, 0, 34, 0.1);
-    border: 1px solid rgba(255, 0, 34, 0.32);
-    color: var(--text);
-}
-
-.meta-pill.gold-accent {
-    color: var(--gold);
-    border-color: var(--gold-subtle);
-    background: rgba(212, 175, 55, 0.08);
-}
-
-.game-port {
-    font-size: 0.9rem;
-    color: var(--text-muted);
-    z-index: 2;
-    margin-bottom: 0.85rem;
-}
-
-.cached-tag {
-    color: var(--green);
-    font-weight: 700;
-}
-
-.game-card button {
-    background: linear-gradient(135deg, var(--primary-dark), var(--primary));
-    color: #ffffff;
-    border: 1px solid rgba(255, 0, 34, 0.55);
-    padding: 0.68rem 1.2rem;
-    border-radius: 4px;
-    cursor: pointer;
-    font-weight: bold;
-    font-family: 'Audiowide', cursive;
-    letter-spacing: 1px;
-    font-size: 0.8rem;
-    transition: all 0.25s ease;
-    z-index: 2;
-    width: 100%;
-}
-
-.game-card button:hover:not(:disabled) {
-    background: linear-gradient(135deg, var(--primary), var(--primary-light));
-    box-shadow: var(--glow-red);
-}
-
-.game-card button:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-}
-
-.no-results {
-    grid-column: 1 / -1;
-    text-align: center;
-    padding: 2.5rem;
-    color: var(--text-muted);
-    font-size: 1.15rem;
-}
-
-footer {
-    background: rgba(0, 0, 0, 0.97);
-    backdrop-filter: blur(10px);
-    text-align: center;
-    padding: 1.15rem;
-    margin-top: auto;
-    border-top: 1px solid rgba(255, 0, 34, 0.28);
-    position: relative;
-    z-index: 5;
-}
-
-footer::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 1px;
-    background: linear-gradient(90deg, transparent, var(--primary), var(--gold), transparent);
-}
-
-footer p {
-    color: var(--text-muted);
-    font-size: 0.9rem;
-}
-</style>
-</head>
-<body>
-<div class="bg-radial"></div>
-<div class="bg-grid"></div>
-
-<!-- Console Startup Splash Screen (Quotes intentionally omitted at startup) -->
-<div id="splash">
-    <div class="console-splash-shell">
-        <div class="console-top-bar">
-            <span>CODEX-SYS // KERNEL v9.0</span>
-            <div class="console-led-group">
-                <span class="console-led"></span>
-                <span class="console-led gold"></span>
-                <span class="console-led green"></span>
-            </div>
-        </div>
-
-        <div class="splash-presenter">Ali's Productions Presents</div>
-        <h1 class="splash-console-title">CODEX-RETURNS</h1>
-        <p class="splash-console-sub">LOCALHOST ARCADE CONSOLE &bull; MULTI-PORT ENGINE</p>
-
-        <div class="boot-diag-box">
-            <div class="boot-diag-line">
-                <strong>[01] GRAPHICS &amp; SHADER BUS</strong>
-                <span class="ok">ONLINE</span>
-            </div>
-            <div class="boot-diag-line">
-                <strong>[02] CACHE VAULT (.cache/games)</strong>
-                <span class="ok">MOUNTED</span>
-            </div>
-            <div class="boot-diag-line">
-                <strong>[03] LOCALHOST PORT ROUTER</strong>
-                <span class="ok">ARMED</span>
-            </div>
-        </div>
-
-        <div class="boot-gauge-wrap">
-            <div class="boot-gauge-meta">
-                <span id="boot-gauge-label" class="boot-gauge-label">Booting console firmware...</span>
-                <span id="boot-gauge-pct" class="boot-gauge-pct">0%</span>
-            </div>
-            <div class="boot-gauge-track">
-                <div id="boot-gauge-fill" class="boot-gauge-fill"></div>
-            </div>
-        </div>
-
-        <div class="splash-actions">
-            <div id="splash-status-text" class="splash-status-text">Powering on CodeX-Returns console...</div>
-            <button type="button" class="enter-console-btn" onclick="dismissSplash(true)">ENTER CONSOLE</button>
-        </div>
-    </div>
-</div>
-
-<header>
-    <div class="presenter-line">Ali's Productions Presents</div>
-    <h1 class="main-title">CODEX-RETURNS</h1>
-</header>
-
-<main>
-    <section id="active-ports-bar" class="active-ports-bar">
-        <div class="active-ports-title">
-            <span class="active-ports-dot"></span>
-            <span>ACTIVE PORTS</span>
-        </div>
-        <div id="active-ports-list" class="active-ports-list">
-            <span class="active-ports-empty">No game ports running yet. Launch a game to bind a port.</span>
-        </div>
-    </section>
-
-    <section id="quote-banner" class="quote-banner">
-        <div id="quote-lines" class="quote-lines"></div>
-        <div class="quote-footer-bar">
-            <div id="quote-author" class="quote-author"></div>
-            <button id="cycle-quote-btn" class="cycle-quote-btn" type="button" onclick="cycleQuote()">
-                NEXT QUOTE
-            </button>
-        </div>
-    </section>
-
-    <section class="content">
-        <div class="controls-top">
-            <div class="num-input-group">
-                <label for="game-num-input">GAME #</label>
-                <input id="game-num-input" type="number" min="1" />
-            </div>
-            <button id="launch-btn" class="action-btn" onclick="launchByNumber()">FETCH &amp; RUN</button>
-            <button id="sync-btn" class="action-btn secondary-btn" onclick="syncRepo()">SYNC REPO</button>
-        </div>
-
-        <div id="search-row" class="controls-sub">
-            <div class="search-bar">
-                <input id="search-input" type="text" placeholder="Search game name or number..." oninput="onSearchInput()" />
-                <button id="clear-search-btn" class="clear-search-btn" type="button" onclick="clearSearch()">CLEAR</button>
-            </div>
-        </div>
-
-        <div id="launch-panel" class="launch-panel">
-            <div class="launch-top-meta">
-                <div id="launch-game-heading" class="launch-game-heading">GAME LOADER</div>
-                <div class="launch-page-controls">
-                    <button id="force-toggle-btn" class="force-toggle-btn" type="button" onclick="toggleForceRedownload()">
-                        <span class="toggle-dot"></span>
-                        <span>FORCE REDOWNLOAD: OFF</span>
-                    </button>
-                    <button id="back-grid-btn" class="back-grid-btn" type="button" onclick="backToGamesGrid()">
-                        BROWSE GAMES
-                    </button>
-                </div>
-            </div>
-
-            <div class="launch-header-row">
-                <div id="launch-stage" class="launch-stage">Fetching file</div>
-                <div id="launch-percent" class="launch-percent-green">0.0%</div>
-            </div>
-            <div id="launch-detail" class="launch-detail">Preparing game files...</div>
-            <div class="progress-track">
-                <div id="progress-fill" class="progress-fill-green"></div>
-            </div>
-            <div class="launch-footer-row">
-                <div id="launch-speed" class="launch-speed">Speed: 0.0 KB/s</div>
-                <div id="launch-submeta" class="launch-submeta">0 / 0 files</div>
-            </div>
-
-            <div id="ready-action-area" class="ready-action-area">
-                <div class="ready-btn-row">
-                    <button id="complete-action-btn" class="complete-action-btn" type="button" onclick="onReadyActionPressed()">
-                        COPY GAME LINK &amp; SHOW STEPS
-                    </button>
-                    <button id="reload-game-btn" class="back-grid-btn" type="button" onclick="reloadCurrentGame()">
-                        RUN AGAIN
-                    </button>
-                </div>
-
-                <div id="port-guide-box" class="port-guide-box active">
-                    <code id="port-url-display" class="port-url-code"></code>
-                    <ul class="port-steps-list">
-                        <li><span class="step-badge">1.</span> Open your browser (link is auto-copied to your clipboard).</li>
-                        <li><span class="step-badge">2.</span> Click the search / address bar and press <kbd>Ctrl+V</kbd>.</li>
-                        <li><span class="step-badge">3.</span> Press <kbd>Enter</kbd> and wait for it to load.</li>
-                    </ul>
-                </div>
-            </div>
-        </div>
-
-        <div id="status-msg">Initializing...</div>
-
-        <div id="games-grid" class="games-grid"></div>
-    </section>
-</main>
-
-<footer>
-    <p>Ali's Productions &bull; CodeX-Returns &bull; Cache folder: <code>.cache/</code></p>
-</footer>
-
-<script>
-let gamesData = [];
-let activePortsData = [];
-let busy = false;
-let forceRedownload = false;
-let selectedGameNum = null;
-let latestLaunchUrl = "";
-let splashDismissed = false;
-
-(function runConsoleBoot() {
-    const steps = [
-        { pct: 24, label: "Checking local cache & port table...", status: "SYS.INIT // Verifying local directories" },
-        { pct: 58, label: "Warming up multi-port HTTP engine...", status: "BUS.SCAN // Binding localhost sockets" },
-        { pct: 86, label: "Synchronizing arcade game index...", status: "INDEX.LOAD // Reading repository tree" },
-        { pct: 100, label: "Console ready.", status: "SYS.READY // Welcome to CodeX-Returns" },
-    ];
-
-    let i = 0;
-    const fillEl = document.getElementById("boot-gauge-fill");
-    const pctEl = document.getElementById("boot-gauge-pct");
-    const labelEl = document.getElementById("boot-gauge-label");
-    const statusEl = document.getElementById("splash-status-text");
-
-    const interval = setInterval(() => {
-        if (splashDismissed || i >= steps.length) {
-            clearInterval(interval);
-            setTimeout(() => dismissSplash(false), 320);
-            return;
-        }
-        const s = steps[i++];
-        fillEl.style.width = `${s.pct}%`;
-        pctEl.textContent = `${s.pct}%`;
-        labelEl.textContent = s.label;
-        statusEl.textContent = s.status;
-    }, 320);
-})();
-
-function dismissSplash(immediate) {
-    if (splashDismissed) return;
-    splashDismissed = true;
-    const splash = document.getElementById("splash");
-    if (!splash) return;
-    splash.classList.add("fade-out");
-    setTimeout(() => {
-        splash.style.display = "none";
-    }, immediate ? 180 : 480);
-}
-
-document.getElementById("game-num-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") launchByNumber();
-});
-
-function escapeHtml(s) {
-    return String(s)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
-}
-
-function setLoaderView(showLoader) {
-    const panel = document.getElementById("launch-panel");
-    const grid = document.getElementById("games-grid");
-    const searchRow = document.getElementById("search-row");
-
-    if (showLoader) {
-        panel.classList.add("active");
-        grid.classList.add("hidden");
-        searchRow.classList.add("hidden");
-    } else {
-        panel.classList.remove("active");
-        grid.classList.remove("hidden");
-        searchRow.classList.remove("hidden");
-    }
-}
-
-function backToGamesGrid() {
-    if (busy) return;
-    setLoaderView(false);
-}
-
-function toggleForceRedownload() {
-    forceRedownload = !forceRedownload;
-    const btn = document.getElementById("force-toggle-btn");
-    btn.classList.toggle("active", forceRedownload);
-    btn.innerHTML = `<span class="toggle-dot"></span><span>FORCE REDOWNLOAD: ${forceRedownload ? "ON" : "OFF"}</span>`;
-}
-
-function renderActivePorts(ports) {
-    activePortsData = Array.isArray(ports) ? ports : [];
-    const listEl = document.getElementById("active-ports-list");
-    if (!activePortsData.length) {
-        listEl.innerHTML = '<span class="active-ports-empty">No game ports running yet. Launch a game to bind a port.</span>';
-        return;
-    }
-    listEl.innerHTML = activePortsData.map(p => `
-        <div class="port-pill-group">
-            <button type="button" class="port-pill-copy" title="Copy ${escapeHtml(p.url)}" onclick="copySpecificPort('${escapeHtml(p.url)}', this)">
-                <strong>PORT ${p.port}</strong>
-                <span>#${p.num} ${escapeHtml(p.name)}</span>
-            </button>
-            <button type="button" class="port-pill-stop" title="Stop Port ${p.port}" onclick="stopPort(${p.port})">
-                STOP
-            </button>
-        </div>
-    `).join("");
-}
-
-async function stopPort(port) {
-    try {
-        const res = await fetch("/api/stop_port", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ port: port })
-        });
-        const data = await res.json();
-        if (data.active_ports) {
-            renderActivePorts(data.active_ports);
-        }
-        if (data.games) {
-            gamesData = data.games;
-            renderGames();
-        }
-        if (latestLaunchUrl && latestLaunchUrl.includes(`:${port}/`)) {
-            latestLaunchUrl = "";
-            document.getElementById("ready-action-area").classList.remove("visible");
-        }
-        if (data.status) {
-            document.getElementById("status-msg").textContent = data.status;
-        }
-    } catch (err) {
-        document.getElementById("status-msg").textContent = "Failed to stop port: " + err;
-    }
-}
-
-async function copySpecificPort(url, btnEl) {
-    const ok = await copyTextFallback(url);
-    latestLaunchUrl = url;
-    document.getElementById("port-url-display").textContent = url;
-    document.getElementById("ready-action-area").classList.add("visible");
-    if (btnEl) {
-        const prev = btnEl.innerHTML;
-        btnEl.innerHTML = ok ? `<strong>COPIED</strong> <span>${escapeHtml(url)}</span>` : prev;
-        setTimeout(() => { btnEl.innerHTML = prev; }, 1400);
-    }
-}
-
-function renderQuote(quoteObj) {
-    if (!quoteObj) return;
-    const linesHtml = (quoteObj.lines || [])
-        .map(line => `<span class="quote-line">${escapeHtml(line)}</span>`)
-        .join("");
-    document.getElementById("quote-lines").innerHTML = linesHtml;
-    document.getElementById("quote-author").textContent = `— ${quoteObj.author || "CODEX"}`;
-}
-
-async function cycleQuote() {
-    const btn = document.getElementById("cycle-quote-btn");
-    btn.disabled = true;
-    try {
-        const res = await fetch("/api/quote");
-        const data = await res.json();
-        if (data.quote) {
-            renderQuote(data.quote);
-        }
-    } catch (_) {}
-    btn.disabled = false;
-}
-
-function setBusyState(state, msg) {
-    busy = state;
-    document.getElementById("launch-btn").disabled = state;
-    document.getElementById("sync-btn").disabled = state;
-    document.getElementById("force-toggle-btn").disabled = state;
-    document.getElementById("back-grid-btn").disabled = state;
-    document.querySelectorAll(".game-card button").forEach(btn => {
-        btn.disabled = state;
-    });
-    if (msg !== undefined) {
-        document.getElementById("status-msg").textContent = msg;
-    }
-}
-
-function showLaunchProgress({ stage, detail, percent, speed, filesDone, filesTotal }) {
-    const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
-    document.getElementById("launch-stage").textContent = stage || "Fetching file";
-    document.getElementById("launch-detail").textContent = detail || "";
-    document.getElementById("launch-percent").textContent = `${clamped.toFixed(1)}%`;
-    document.getElementById("progress-fill").style.width = `${clamped}%`;
-    document.getElementById("launch-speed").textContent = `Speed: ${speed || "0.0 KB/s"}`;
-    document.getElementById("launch-submeta").textContent =
-        filesTotal > 0 ? `${filesDone} / ${filesTotal} files` : "Building files";
-
-    const readyArea = document.getElementById("ready-action-area");
-    if (clamped >= 100 && latestLaunchUrl) {
-        readyArea.classList.add("visible");
-    } else if (clamped < 100) {
-        readyArea.classList.remove("visible");
-    }
-}
-
-async function copyTextFallback(text) {
-    if (!text) return false;
-    try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(text);
-            return true;
-        }
-    } catch (_) {}
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.left = "-9999px";
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    let ok = false;
-    try {
-        ok = document.execCommand("copy");
-    } catch (_) {
-        ok = false;
-    }
-    ta.remove();
-    return ok;
-}
-
-async function onReadyActionPressed() {
-    if (!latestLaunchUrl) return;
-    const copied = await copyTextFallback(latestLaunchUrl);
-    document.getElementById("port-url-display").textContent = latestLaunchUrl;
-    document.getElementById("port-guide-box").classList.add("active");
-    const btn = document.getElementById("complete-action-btn");
-    btn.textContent = copied ? "LINK COPIED — READY TO PASTE (CTRL+V)" : "SHOWING LINK & STEPS";
-    setTimeout(() => {
-        btn.textContent = "COPY GAME LINK & SHOW STEPS";
-    }, 2200);
-}
-
-function reloadCurrentGame() {
-    if (busy || !selectedGameNum) return;
-    launchGame(selectedGameNum);
-}
-
-function onSearchInput() {
-    const input = document.getElementById("search-input");
-    const clearBtn = document.getElementById("clear-search-btn");
-    clearBtn.style.display = input.value.trim().length > 0 ? "inline-block" : "none";
-    renderGames();
-}
-
-function clearSearch() {
-    const input = document.getElementById("search-input");
-    input.value = "";
-    document.getElementById("clear-search-btn").style.display = "none";
-    renderGames();
-}
-
-function renderGames() {
-    const q = document.getElementById("search-input").value.trim().toLowerCase();
-    const grid = document.getElementById("games-grid");
-
-    const filtered = q
-        ? gamesData.filter(g => g.name.toLowerCase().includes(q) || String(g.num) === q)
-        : gamesData;
-
-    if (!filtered.length) {
-        grid.innerHTML = '<div class="no-results">No games found. Set GITHUB_REPO_URL at the top of codex_returns.py and click SYNC REPO.</div>';
-        return;
-    }
-
-    grid.innerHTML = filtered.map((g, idx) => {
-        const cacheBadge = g.cached ? '<span class="cached-tag">&bull; CACHED</span>' : 'Remote';
-        const delay = Math.min(idx * 0.025, 0.45).toFixed(2);
-        const fileCount = Number(g.file_count || 0);
-        const sizeLabel = escapeHtml(g.size_formatted || "0 B");
-        return `
-            <div class="game-card" style="animation-delay: ${delay}s;">
-                <div>
-                    <div class="game-num">#${g.num}</div>
-                    <h3>${escapeHtml(g.name)}</h3>
-                    <div class="game-meta-pills">
-                        <span class="meta-pill">${fileCount} ${fileCount === 1 ? "file" : "files"}</span>
-                        <span class="meta-pill gold-accent">${sizeLabel}</span>
-                    </div>
-                </div>
-                <div class="game-port">Port ${g.port} &bull; ${cacheBadge}</div>
-                <button onclick="launchGame(${g.num})" ${busy ? "disabled" : ""}>LAUNCH #${g.num}</button>
-            </div>
-        `;
-    }).join("");
-}
-
-async function loadInitialGames() {
-    try {
-        const res = await fetch("/api/games");
-        const data = await res.json();
-        if (data.quote) renderQuote(data.quote);
-        if (data.active_ports) renderActivePorts(data.active_ports);
-        gamesData = data.games || [];
-        renderGames();
-        document.getElementById("status-msg").textContent = data.status || "Ready.";
-        if (!gamesData.length) {
-            await syncRepo();
-        }
-    } catch (err) {
-        document.getElementById("status-msg").textContent = "Failed to load games: " + err;
-    }
-}
-
-async function syncRepo() {
-    if (busy) return;
-    setLoaderView(false);
-    setBusyState(true, "Fetching repository folder tree...");
-    try {
-        const res = await fetch("/api/refresh", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({})
-        });
-        const data = await res.json();
-        if (data.games) {
-            gamesData = data.games;
-            renderGames();
-        }
-        if (data.active_ports) {
-            renderActivePorts(data.active_ports);
-        }
-        setBusyState(false, data.status || "Synced.");
-    } catch (err) {
-        setBusyState(false, "Sync error: " + err);
-    }
-}
-
-function launchByNumber() {
-    if (busy) return;
-    const val = parseInt(document.getElementById("game-num-input").value, 10);
-    if (!val || val < 1) {
-        document.getElementById("status-msg").textContent = "Enter a valid game number.";
-        return;
-    }
-    launchGame(val);
-}
-
-async function launchGame(num) {
-    if (busy) return;
-    selectedGameNum = num;
-    latestLaunchUrl = "";
-    document.getElementById("game-num-input").value = num;
-    document.getElementById("ready-action-area").classList.remove("visible");
-
-    const knownGame = gamesData.find(g => g.num === num);
-    const targetPort = knownGame ? knownGame.port : (8000 + num);
-    const titleText = knownGame ? `#${num} - ${knownGame.name}` : `GAME #${num}`;
-    document.getElementById("launch-game-heading").innerHTML =
-        `GAME LOADER // <span>${escapeHtml(titleText)}</span>`;
-
-    setLoaderView(true);
-    setBusyState(true, `Preparing Game #${num}${forceRedownload ? " (Force Redownload)" : ""}...`);
-    showLaunchProgress({
-        stage: "Fetching file",
-        detail: forceRedownload
-            ? `Force redownloading all files for Game #${num}...`
-            : `Checking cache & preparing Game #${num}...`,
-        percent: 1.0,
-        speed: "0.0 KB/s",
-        filesDone: 0,
-        filesTotal: knownGame ? (knownGame.file_count || 0) : 0
-    });
-
-    const pollTimer = setInterval(async () => {
-        try {
-            const pRes = await fetch("/api/progress");
-            const pData = await pRes.json();
-            if (pData && pData.active) {
-                showLaunchProgress(pData);
-            }
-        } catch (_) {}
-    }, 110);
-
-    try {
-        const res = await fetch("/api/launch", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ num: num, force_redownload: forceRedownload })
-        });
-        const data = await res.json();
-        clearInterval(pollTimer);
-
-        if (data.games) {
-            gamesData = data.games;
-        }
-        if (data.active_ports) {
-            renderActivePorts(data.active_ports);
-        }
-        if (data.ok && data.url) {
-            latestLaunchUrl = data.url;
-            document.getElementById("port-url-display").textContent = data.url;
-            const frontCopied = await copyTextFallback(data.url);
-            const isCopied = Boolean(data.copied || frontCopied);
-            if (data.progress) {
-                data.progress.detail = isCopied
-                    ? `Ready on ${data.url} - Auto-copied to clipboard`
-                    : `Ready on ${data.url} - Click button below to copy link`;
-            }
-        }
-        if (data.progress) {
-            showLaunchProgress(data.progress);
-        }
-        setBusyState(false, data.status || `Started Port ${targetPort}`);
-        renderGames();
-    } catch (err) {
-        clearInterval(pollTimer);
-        setBusyState(false, "Launch error: " + err);
-    }
-}
-
-loadInitialGames();
-</script>
-</body>
-</html>
-"""
-
-
-class LauncherState:
+class LauncherAPI:
     def __init__(self):
-        self.games: list[dict] = []
-        self.quote: dict = pick_next_quote()
-        self.status: str = f"Repo: {GITHUB_REPO_URL}  |  Cache: .cache/"
-        self.servers: dict[int, ThreadingHTTPServer] = {}
-        self.game_ports: dict[int, int] = {}
-        self.port_info: dict[int, dict] = {}
-        self.progress: dict = {
-            "active": False,
-            "stage": "Idle",
-            "detail": "",
-            "percent": 0.0,
-            "speed": "0.0 KB/s",
-            "filesDone": 0,
-            "filesTotal": 0,
-        }
-        self.lock = threading.Lock()
-        self.launch_lock = threading.Lock()
-        self.progress_lock = threading.Lock()
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        GAMES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self._state_lock = threading.Lock()
+        self._server_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._state = self._load_state()
+        self._apply_config_to_runtime(self._state["config"])
 
-        if INDEX_CACHE_PATH.exists():
+        self._window = None
+        self._servers: dict[int, dict] = {}
+        self._ui_server: ThreadingHTTPServer | None = None
+        self._ui_port: int | None = None
+        self._started_at = time.monotonic()
+        self._last_asset_sync_at: float = 0.0
+        self._last_msg_poll_at: float = 0.0
+        self._msg_backoff_until: float = 0.0
+        self._poll_thread_started = False
+
+        # Session stays strictly in memory
+        self._active_user: dict | None = None
+        self._failed_attempts: dict[str, tuple[int, float]] = {}
+
+        # Remote synced state
+        self._users: list[dict] = []
+        self._quotes: list[tuple[str, str]] = list(DEFAULT_QUOTES)
+        self._last_quote_idx: int | None = None
+        self._maintenance: dict = {
+            "enabled": False,
+            "message": "",
+            "eta": "",
+            "allow_admin_bypass": True,
+        }
+        self._announcement: str = ""
+        self._games_meta: dict[str, dict] = {}
+        self._remote_messages: list[dict] = []
+
+    def _load_state(self) -> dict:
+        cfg = dict(DEFAULT_CONFIG)
+        play_counts: dict[str, int] = {}
+        playtime_sec: dict[str, float] = {}
+        activity: list[dict] = []
+        seen_message_ids: list[str] = []
+        metrics = {
+            "total_launches": 0,
+            "total_downloaded_bytes": 0,
+            "total_playtime_sec": 0.0,
+        }
+
+        if USER_STATE_PATH.exists():
             try:
-                saved = json.loads(INDEX_CACHE_PATH.read_text(encoding="utf-8"))
-                if isinstance(saved, list) and saved:
-                    self.games = saved
-                    self.status = (
-                        f"Loaded {len(self.games)} games from .cache/  •  Click SYNC REPO to refresh"
-                    )
+                raw = json.loads(USER_STATE_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    if isinstance(raw.get("config"), dict):
+                        cfg.update(raw["config"])
+                    if isinstance(raw.get("play_counts"), dict):
+                        play_counts = {str(k): int(v) for k, v in raw["play_counts"].items()}
+                    if isinstance(raw.get("playtime_sec"), dict):
+                        playtime_sec = {str(k): float(v) for k, v in raw["playtime_sec"].items()}
+                    if isinstance(raw.get("activity"), list):
+                        activity = raw["activity"][-120:]
+                    if isinstance(raw.get("seen_message_ids"), list):
+                        seen_message_ids = [str(x) for x in raw["seen_message_ids"]][-300:]
+                    if isinstance(raw.get("metrics"), dict):
+                        metrics.update(raw["metrics"])
             except Exception:
                 pass
 
-    def next_quote(self) -> dict:
-        with self.lock:
-            self.quote = pick_next_quote()
-            return dict(self.quote)
+        return {
+            "config": cfg,
+            "play_counts": play_counts,
+            "playtime_sec": playtime_sec,
+            "activity": activity,
+            "seen_message_ids": seen_message_ids,
+            "metrics": metrics,
+        }
 
-    def _active_ports_locked(self) -> list[dict]:
-        return [
-            dict(info) for port, info in sorted(self.port_info.items()) if port in self.servers
-        ]
-
-    def get_active_ports(self) -> list[dict]:
-        with self.lock:
-            return self._active_ports_locked()
-
-    def _shutdown_server_instance(self, httpd: ThreadingHTTPServer | None):
-        if not httpd:
-            return
+    def _save_state(self):
         try:
-            httpd.shutdown()
-            httpd.server_close()
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            USER_STATE_PATH.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
         except Exception:
             pass
 
-    def stop_port(self, port: int) -> dict:
-        with self.lock:
-            httpd = self.servers.pop(port, None)
-            info = self.port_info.pop(port, None)
-            if info and self.game_ports.get(info["num"]) == port:
-                self.game_ports.pop(info["num"], None)
+    def _apply_config_to_runtime(self, cfg: dict):
+        self.assets_owner, self.assets_repo = parse_github_repo(
+            cfg.get("assets_repo_url") or ASSETS_REPO_URL
+        )
+        self.assets_branch = (cfg.get("assets_branch") or ASSETS_BRANCH).strip() or "main"
+        self.games_owner, self.games_repo = parse_github_repo(
+            cfg.get("games_repo_url") or GAMES_REPO_URL
+        )
+        self.games_branch = (cfg.get("games_branch") or GAMES_BRANCH).strip() or "main"
+        self.games_folder = (cfg.get("games_folder") or GAMES_FOLDER).strip().strip("/") or "files"
+        self.max_workers = max(1, min(64, int(cfg.get("max_workers") or MAX_WORKERS)))
+        self.message_poll_interval = max(
+            30.0, float(cfg.get("message_poll_interval_sec") or DEFAULT_MESSAGE_POLL_SEC)
+        )
+        self.session = build_session(self.max_workers)
+        GameBootHTTPHandler.boot_enabled = bool(cfg.get("show_boot_overlay", True))
 
-            if httpd:
-                label = f" (#{info['num']} '{info['name']}')" if info else ""
-                self.status = f"Stopped Port {port}{label}"
-                ok = True
-            else:
-                self.status = f"Port {port} was not active."
-                ok = False
+    def get_icon_path(self) -> Path | None:
+        for candidate in (
+            ASSETS_CACHE_DIR / "icon.ico",
+            ASSETS_CACHE_DIR / "ui" / "icon.ico",
+            BASE_DIR / "icon.ico",
+        ):
+            if candidate.is_file():
+                return candidate
+        return None
 
-            snapshot = {
-                "ok": ok,
-                "active_ports": self._active_ports_locked(),
-                "games": self._serialize_games_locked(),
-                "status": self.status,
-            }
+    def set_window(self, window):
+        self._window = window
+        icon_p = self.get_icon_path()
+        if icon_p:
+            apply_windows_icon(icon_p)
 
-        self._shutdown_server_instance(httpd)
-        return snapshot
+    def _ensure_ui_files(self):
+        ASSETS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        ui_dir = ASSETS_CACHE_DIR / "ui"
+        ui_dir.mkdir(parents=True, exist_ok=True)
+        index_path = ui_dir / "index.html"
+        css_path = ui_dir / "styles.css"
+        if not index_path.is_file():
+            index_path.write_text(FULL_UI_HTML, encoding="utf-8")
+        if not css_path.is_file():
+            css_path.write_text(FULL_UI_CSS, encoding="utf-8")
 
-    def _set_progress(self, **kwargs):
-        with self.progress_lock:
-            self.progress.update(kwargs)
+    def start_ui_server(self) -> int:
+        self._ensure_ui_files()
+        handler = partial(QuietUIHandler, directory=str(ASSETS_CACHE_DIR))
+        port, _ = find_free_port(None)
+        server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self._ui_server = server
+        self._ui_port = port
+        self._start_message_poll_loop()
+        return port
 
-    def get_progress(self) -> dict:
-        with self.progress_lock:
-            return dict(self.progress)
+    def _start_message_poll_loop(self):
+        if self._poll_thread_started:
+            return
+        self._poll_thread_started = True
 
-    def _compute_game_stats(self, game: dict) -> tuple[int, int]:
-        name = game["name"]
-        files = game.get("files", [])
-        sizes = game.get("file_sizes", {})
-        dest_dir = GAMES_CACHE_DIR / name
-
-        file_count = len(files)
-        total_bytes = 0
-
-        if file_count > 0:
-            for rel in files:
-                local_file = dest_dir / rel
-                if local_file.exists() and local_file.is_file():
-                    total_bytes += local_file.stat().st_size
-                elif isinstance(sizes, dict) and isinstance(sizes.get(rel), (int, float)):
-                    total_bytes += int(sizes[rel])
-        elif dest_dir.exists():
-            disk_files = [p for p in dest_dir.rglob("*") if p.is_file()]
-            file_count = len(disk_files)
-            total_bytes = sum(p.stat().st_size for p in disk_files)
-
-        return file_count, total_bytes
-
-    def _serialize_games_locked(self) -> list[dict]:
-        out = []
-        for g in self.games:
-            num = g["num"]
-            name = g["name"]
-            file_count, total_bytes = self._compute_game_stats(g)
-            out.append(
-                {
-                    "num": num,
-                    "name": name,
-                    "port": self.game_ports.get(num, BASE_PORT + num),
-                    "cached": (GAMES_CACHE_DIR / name / "index.html").exists(),
-                    "file_count": file_count,
-                    "total_bytes": total_bytes,
-                    "size_formatted": format_size(total_bytes),
-                }
-            )
-        return out
-
-    def serialize_games(self) -> list[dict]:
-        with self.lock:
-            return self._serialize_games_locked()
-
-    def refresh_games(self, token: str = "") -> dict:
-        with self.launch_lock:
-            try:
-                owner, repo = parse_github_repo(GITHUB_REPO_URL)
-                session = build_session(token or os.environ.get("GITHUB_TOKEN", ""))
-                tree_data = None
-                used_branch = BRANCH
-
-                for b in [BRANCH, "master" if BRANCH != "master" else "main"]:
-                    url = (
-                        f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}"
-                        f"/git/trees/{quote(b)}?recursive=1"
-                    )
-                    resp = session.get(url, timeout=30)
-                    if resp.status_code == 404:
-                        continue
-                    resp.raise_for_status()
-                    tree_data = resp.json()
-                    used_branch = b
-                    break
-
-                if not tree_data or "tree" not in tree_data:
-                    raise RuntimeError("Could not fetch repository tree on 'main' or 'master'.")
-
-                prefix = GAMES_FOLDER.strip("/") + "/"
-                folders: set[str] = set()
-                file_map: dict[str, list[str]] = {}
-                size_map: dict[str, dict[str, int]] = {}
-
-                for item in tree_data["tree"]:
-                    path = item.get("path", "")
-                    if not path.startswith(prefix):
-                        continue
-                    rel = path[len(prefix):]
-                    parts = rel.split("/")
-                    game_name = parts[0].strip()
-                    if not game_name:
-                        continue
-                    folders.add(game_name)
-                    if item.get("type") == "blob" and len(parts) >= 2:
-                        sub_rel = "/".join(parts[1:])
-                        file_map.setdefault(game_name, []).append(sub_rel)
-                        if isinstance(item.get("size"), int):
-                            size_map.setdefault(game_name, {})[sub_rel] = item["size"]
-
-                new_games = [
-                    {
-                        "num": idx,
-                        "name": name,
-                        "branch": used_branch,
-                        "files": sorted(file_map.get(name, [])),
-                        "file_sizes": size_map.get(name, {}),
-                    }
-                    for idx, name in enumerate(sorted(folders, key=str.lower), start=1)
-                ]
-                INDEX_CACHE_PATH.write_text(json.dumps(new_games, indent=2), encoding="utf-8")
-
-                with self.lock:
-                    self.games = new_games
-                    self.status = (
-                        f"Found {len(self.games)} games in '{GAMES_FOLDER}/' ({used_branch}) • Cached in .cache/"
-                    )
-                    return {
-                        "ok": True,
-                        "games": self._serialize_games_locked(),
-                        "active_ports": self._active_ports_locked(),
-                        "status": self.status,
-                    }
-            except Exception as exc:
-                with self.lock:
-                    self.status = f"Error: {exc}"
-                    return {
-                        "ok": False,
-                        "games": self._serialize_games_locked(),
-                        "active_ports": self._active_ports_locked(),
-                        "status": self.status,
-                    }
-
-    def _collect_files_recursive(
-        self, session: requests.Session, owner: str, repo: str, branch: str, folder_rel: str
-    ) -> tuple[list[str], dict[str, int]]:
-        found: list[str] = []
-        sizes: dict[str, int] = {}
-        base_folder = f"{GAMES_FOLDER.strip('/')}/{folder_rel}".strip("/")
-
-        def walk(sub_rel: str):
-            target_path = f"{base_folder}/{sub_rel}".strip("/") if sub_rel else base_folder
-            api_url = (
-                f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}"
-                f"/contents/{quote(target_path, safe='/')}?ref={quote(branch)}"
-            )
-            r = session.get(api_url, timeout=20)
-            r.raise_for_status()
-            entries = r.json()
-            if not isinstance(entries, list):
-                return
-            for entry in entries:
-                etype = entry.get("type")
-                ename = entry.get("name", "")
-                if not ename:
+        def _loop():
+            while True:
+                time.sleep(10.0)
+                if not self._active_user:
                     continue
-                next_rel = f"{sub_rel}/{ename}".strip("/") if sub_rel else ename
-                if etype == "file":
-                    found.append(next_rel)
-                    if isinstance(entry.get("size"), int):
-                        sizes[next_rel] = entry["size"]
-                elif etype == "dir":
-                    walk(next_rel)
+                now = time.monotonic()
+                if now < self._msg_backoff_until:
+                    continue
+                if (now - self._last_msg_poll_at) >= self.message_poll_interval:
+                    self.poll_messages_now(force=False)
 
-        walk("")
-        return sorted(found), sizes
+        threading.Thread(target=_loop, daemon=True).start()
 
-    def launch_game(self, num: int, force_redownload: bool = False, token: str = "") -> dict:
-        with self.launch_lock:
-            start_time = time.monotonic()
-            total_bytes_downloaded = 0
-            completed_files = 0
-            skipped_files = 0
-            total_files = 0
-            desired_port = BASE_PORT + num
-
-            self._set_progress(
-                active=True,
-                stage="Fetching file",
-                detail=f"Resolving Game #{num} metadata...",
-                percent=2.0,
-                speed="0.0 KB/s",
-                filesDone=0,
-                filesTotal=0,
+    def _emit_progress(self, payload: dict):
+        if not self._window:
+            return
+        try:
+            self._window.evaluate_js(
+                f"window.updateLaunchProgress && window.updateLaunchProgress({json.dumps(payload)});"
             )
+        except Exception:
+            pass
 
-            try:
-                with self.lock:
-                    game = next((g for g in self.games if g["num"] == num), None)
-                if not game:
-                    raise ValueError(f"Game #{num} not found in list.")
+    def _emit_popup_message(self, msg_obj: dict):
+        if not self._window:
+            return
+        try:
+            self._window.evaluate_js(
+                f"window.onRemoteMessage && window.onRemoteMessage({json.dumps(msg_obj)});"
+            )
+        except Exception:
+            pass
 
-                owner, repo = parse_github_repo(GITHUB_REPO_URL)
-                session = build_session(token or os.environ.get("GITHUB_TOKEN", ""))
-                name = game["name"]
-                branch = game.get("branch", BRANCH)
-                files = list(game.get("files", []))
-                expected_sizes = dict(game.get("file_sizes") or {})
-                dest_dir = GAMES_CACHE_DIR / name
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                resolved_dest = dest_dir.resolve()
+    def _raw_asset_url(self, rel_path: str) -> str:
+        clean = rel_path.lstrip("/")
+        encoded = "/".join(quote(part) for part in clean.split("/"))
+        return (
+            f"https://raw.githubusercontent.com/{quote(self.assets_owner)}/{quote(self.assets_repo)}"
+            f"/{quote(self.assets_branch)}/{encoded}"
+        )
 
-                if not files:
-                    self._set_progress(
-                        active=True,
-                        stage="Fetching file",
-                        detail=f"Scanning directory tree for '{name}'...",
-                        percent=6.0,
-                        speed="0.0 KB/s",
-                        filesDone=0,
-                        filesTotal=0,
-                    )
-                    files, discovered_sizes = self._collect_files_recursive(
-                        session, owner, repo, branch, name
-                    )
-                    game["files"] = files
-                    game["file_sizes"] = discovered_sizes
-                    expected_sizes = discovered_sizes
+    def _fetch_bytes(self, url: str, timeout: int = 25) -> bytes:
+        resp = self.session.get(url, timeout=timeout)
+        if resp.status_code in (403, 429):
+            self._msg_backoff_until = time.monotonic() + 180.0
+        resp.raise_for_status()
+        return resp.content
 
-                total_files = len(files)
-                if total_files == 0:
-                    raise FileNotFoundError(f"No files found inside '{GAMES_FOLDER}/{name}/'.")
+    def _fetch_assets_tree_files(self) -> dict[str, str]:
+        url = (
+            f"https://api.github.com/repos/{quote(self.assets_owner)}/{quote(self.assets_repo)}"
+            f"/git/trees/{quote(self.assets_branch)}?recursive=1"
+        )
+        resp = self.session.get(url, timeout=25)
+        if resp.status_code in (403, 429):
+            self._msg_backoff_until = time.monotonic() + 180.0
+            raise RuntimeError("GitHub API rate limit reached.")
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("truncated"):
+            raise RuntimeError("Assets repository tree exceeded GitHub API limit.")
 
-                progress_io_lock = threading.Lock()
+        found: dict[str, str] = {}
+        for item in data.get("tree", []):
+            if item.get("type") != "blob":
+                continue
+            raw_path = str(item.get("path") or "").strip("/")
+            if not raw_path or ".." in Path(raw_path).parts:
+                continue
+            found[raw_path] = str(item.get("sha") or "")
+        return found
 
-                def fetch_one(rel_path: str):
-                    nonlocal total_bytes_downloaded, completed_files, skipped_files
-                    out_file = (dest_dir / rel_path).resolve()
-                    if not out_file.is_relative_to(resolved_dest):
-                        raise ValueError(f"Invalid relative file path: {rel_path}")
-                    expected_sz = expected_sizes.get(rel_path)
+    def _maybe_self_update_script(self, remote_main_sha: str | None) -> bool:
+        """Update main.py in-place when running as a .py script and remote content differs."""
+        if getattr(sys, "frozen", False):
+            return False
+        current_file = Path(__file__).resolve()
+        if current_file.suffix.lower() != ".py" or not remote_main_sha:
+            return False
+        try:
+            current_bytes = current_file.read_bytes()
+            current_git_sha = hashlib.sha1(
+                f"blob {len(current_bytes)}\0".encode("utf-8") + current_bytes
+            ).hexdigest()
+            if current_git_sha.lower() == remote_main_sha.strip().lower():
+                return False
+            remote_bytes = self._fetch_bytes(self._raw_asset_url(MAIN_SCRIPT_REPO_PATH), timeout=30)
+            if not remote_bytes or b"class LauncherAPI" not in remote_bytes:
+                return False
+            if remote_bytes == current_bytes:
+                return False
+            tmp_path = current_file.with_suffix(".py.tmp")
+            tmp_path.write_bytes(remote_bytes)
+            os.replace(tmp_path, current_file)
+            return True
+        except Exception:
+            return False
 
-                    if not force_redownload and out_file.exists() and out_file.is_file():
-                        existing_bytes = out_file.read_bytes()
-                        is_lfs = _parse_lfs_pointer(existing_bytes) is not None
-                        actual_sz = len(existing_bytes)
-                        if not is_lfs and (
-                            (expected_sz is None and actual_sz > 0)
-                            or (isinstance(expected_sz, int) and actual_sz == expected_sz)
-                        ):
-                            with progress_io_lock:
-                                completed_files += 1
-                                skipped_files += 1
-                                elapsed = max(time.monotonic() - start_time, 0.001)
-                                speed_str = format_speed(total_bytes_downloaded / elapsed)
-                                pct = min(94.0, 8.0 + (completed_files / max(total_files, 1)) * 86.0)
-                            self._set_progress(
-                                active=True,
-                                stage="Fetching file",
-                                detail=f"Cached (skipped): {rel_path}",
-                                percent=pct,
-                                speed=speed_str,
-                                filesDone=completed_files,
-                                filesTotal=total_files,
-                            )
-                            return
+    def sync_assets(self, force: bool = False, allow_self_update: bool = True) -> dict:
+        with self._sync_lock:
+            ASSETS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            sha_record_path = ASSETS_CACHE_DIR / ".codex_assets_shas.json"
+            cached_shas: dict[str, str] = {}
+            if sha_record_path.is_file():
+                try:
+                    loaded = json.loads(sha_record_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cached_shas = {str(k): str(v) for k, v in loaded.items()}
+                except Exception:
+                    cached_shas = {}
 
-                    out_file.parent.mkdir(parents=True, exist_ok=True)
-                    encoded_rel = "/".join(quote(p) for p in rel_path.split("/"))
-                    raw_url = (
-                        f"https://raw.githubusercontent.com/{quote(owner)}/{quote(repo)}"
-                        f"/{quote(branch)}/{quote(GAMES_FOLDER.strip('/'))}/{quote(name)}/{encoded_rel}"
-                    )
-
-                    self._set_progress(
-                        active=True,
-                        stage="Fetching file",
-                        detail=f"Fetching file: {rel_path}",
-                    )
-
-                    with session.get(raw_url, stream=True, timeout=30) as resp:
-                        resp.raise_for_status()
-                        chunks: list[bytes] = []
-                        for chunk in resp.iter_content(chunk_size=32768):
-                            if not chunk:
-                                continue
-                            chunks.append(chunk)
-                            c_len = len(chunk)
-                            with progress_io_lock:
-                                total_bytes_downloaded += c_len
-                                elapsed = max(time.monotonic() - start_time, 0.001)
-                                speed_str = format_speed(total_bytes_downloaded / elapsed)
-                                file_ratio = (completed_files + 0.5) / max(total_files, 1)
-                                pct = min(92.0, 8.0 + file_ratio * 84.0)
-                            self._set_progress(
-                                active=True,
-                                stage="Fetching file",
-                                detail=f"Fetching file: {rel_path}",
-                                percent=pct,
-                                speed=speed_str,
-                                filesDone=completed_files,
-                                filesTotal=total_files,
-                            )
-
-                    raw_bytes = b"".join(chunks)
-                    lfs_ptr = _parse_lfs_pointer(raw_bytes)
-                    if lfs_ptr is not None:
-                        oid, lfs_size = lfs_ptr
-                        self._set_progress(
-                            active=True,
-                            stage="Fetching file",
-                            detail=f"Resolving Git LFS object: {rel_path}",
-                        )
-                        lfs_url = _resolve_lfs_download_url(session, owner, repo, oid, lfs_size)
-                        with session.get(lfs_url, stream=True, timeout=60) as lfs_resp:
-                            lfs_resp.raise_for_status()
-                            lfs_chunks: list[bytes] = []
-                            for lfs_chunk in lfs_resp.iter_content(chunk_size=65536):
-                                if not lfs_chunk:
-                                    continue
-                                lfs_chunks.append(lfs_chunk)
-                                c_len = len(lfs_chunk)
-                                with progress_io_lock:
-                                    total_bytes_downloaded += c_len
-                                    elapsed = max(time.monotonic() - start_time, 0.001)
-                                    speed_str = format_speed(total_bytes_downloaded / elapsed)
-                                    file_ratio = (completed_files + 0.5) / max(total_files, 1)
-                                    pct = min(92.0, 8.0 + file_ratio * 84.0)
-                                self._set_progress(
-                                    active=True,
-                                    stage="Fetching file",
-                                    detail=f"Fetching LFS file: {rel_path}",
-                                    percent=pct,
-                                    speed=speed_str,
-                                    filesDone=completed_files,
-                                    filesTotal=total_files,
-                                )
-                        raw_bytes = b"".join(lfs_chunks)
-
-                    out_file.write_bytes(raw_bytes)
-                    with progress_io_lock:
-                        completed_files += 1
-                        elapsed = max(time.monotonic() - start_time, 0.001)
-                        speed_str = format_speed(total_bytes_downloaded / elapsed)
-                        pct = min(94.0, 8.0 + (completed_files / max(total_files, 1)) * 86.0)
-                    self._set_progress(
-                        active=True,
-                        stage="Fetching file",
-                        detail=f"Fetched {rel_path}",
-                        percent=pct,
-                        speed=speed_str,
-                        filesDone=completed_files,
-                        filesTotal=total_files,
-                    )
-
-                with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-                    futures = [pool.submit(fetch_one, rel) for rel in files]
-                    for fut in as_completed(futures):
-                        fut.result()
-
-                elapsed = max(time.monotonic() - start_time, 0.001)
-                speed_str = format_speed(total_bytes_downloaded / elapsed)
-                self._set_progress(
-                    active=True,
-                    stage="Building files",
-                    detail=f"Building files & verifying index.html ({skipped_files} cached skipped)...",
-                    percent=97.0,
-                    speed=speed_str,
-                    filesDone=completed_files,
-                    filesTotal=total_files,
-                )
-
-                index_path = dest_dir / "index.html"
-                if not index_path.exists():
-                    raise FileNotFoundError(f"index.html not found in .cache/games/{name}/")
-
-                old_httpd = None
-                with self.lock:
-                    if num in self.game_ports and self.game_ports[num] in self.servers:
-                        old_port = self.game_ports[num]
-                        old_httpd = self.servers.pop(old_port, None)
-                        self.port_info.pop(old_port, None)
-                        self.game_ports.pop(num, None)
-                self._shutdown_server_instance(old_httpd)
-
-                actual_port, exact_match = find_free_port(desired_port)
-                self._set_progress(
-                    active=True,
-                    stage=f"Starting Port {actual_port}",
-                    detail=(
-                        f"Starting Port {actual_port} for '{name}'..."
-                        if exact_match
-                        else f"Port {desired_port} busy - Starting Port {actual_port} for '{name}'..."
-                    ),
-                    percent=99.0,
-                    speed=speed_str,
-                    filesDone=completed_files,
-                    filesTotal=total_files,
-                )
-
-                handler = partial(GameBootHTTPHandler, directory=str(dest_dir))
-                httpd = ThreadingHTTPServer(("127.0.0.1", actual_port), handler)
-                threading.Thread(target=httpd.serve_forever, daemon=True).start()
-
-                url = f"http://127.0.0.1:{actual_port}/index.html"
-                copied = copy_to_clipboard(url)
-                clip_note = "Auto-copied to clipboard" if copied else "Copy link below"
-
-                with self.lock:
-                    self.servers[actual_port] = httpd
-                    self.game_ports[num] = actual_port
-                    self.port_info[actual_port] = {
-                        "port": actual_port,
-                        "num": num,
-                        "name": name,
-                        "url": url,
-                    }
-                    self.status = f"Port {actual_port} active for #{num} '{name}' • {clip_note}"
-                    games_snap = self._serialize_games_locked()
-                    ports_snap = self._active_ports_locked()
-
-                final_progress = {
-                    "active": True,
-                    "stage": f"Starting Port {actual_port}",
-                    "detail": f"Ready on {url} - {clip_note}",
-                    "percent": 100.0,
-                    "speed": speed_str,
-                    "filesDone": completed_files,
-                    "filesTotal": total_files,
-                }
-                self._set_progress(**final_progress)
-
+            now = time.monotonic()
+            elapsed = now - self._last_asset_sync_at
+            if not force and self._last_asset_sync_at > 0 and elapsed < MIN_SYNC_INTERVAL_SEC:
+                wait_left = round(MIN_SYNC_INTERVAL_SEC - elapsed, 1)
+                self._load_synced_data()
                 return {
                     "ok": True,
-                    "url": url,
-                    "port": actual_port,
-                    "copied": copied,
-                    "progress": final_progress,
-                    "games": games_snap,
-                    "active_ports": ports_snap,
-                    "status": self.status,
+                    "synced": 0,
+                    "used_cache": True,
+                    "updated_self": False,
+                    "message": f"Using cached assets (next scan in {wait_left}s).",
                 }
-            except Exception as exc:
-                elapsed = max(time.monotonic() - start_time, 0.001)
-                speed_str = format_speed(total_bytes_downloaded / elapsed)
-                err_progress = {
-                    "active": True,
-                    "stage": "Launch failed",
-                    "detail": str(exc),
-                    "percent": 0.0,
-                    "speed": speed_str,
-                    "filesDone": completed_files,
-                    "filesTotal": total_files,
+
+            synced_count = 0
+            used_cache = False
+            updated_self = False
+            msg = "Assets scanned."
+
+            try:
+                remote_tree = self._fetch_assets_tree_files()
+                self._last_asset_sync_at = time.monotonic()
+
+                if allow_self_update and MAIN_SCRIPT_REPO_PATH in remote_tree:
+                    if self._maybe_self_update_script(remote_tree[MAIN_SCRIPT_REPO_PATH]):
+                        updated_self = True
+
+                asset_entries = {
+                    k: v for k, v in remote_tree.items() if k != MAIN_SCRIPT_REPO_PATH
                 }
-                self._set_progress(**err_progress)
-                with self.lock:
-                    self.status = f"Launch failed: {exc}"
-                    games_snap = self._serialize_games_locked()
-                    ports_snap = self._active_ports_locked()
+                to_download: list[tuple[str, str]] = []
+                for rel_path, remote_sha in sorted(asset_entries.items()):
+                    dest = ASSETS_CACHE_DIR / rel_path
+                    if (
+                        force
+                        or not dest.is_file()
+                        or not remote_sha
+                        or cached_shas.get(rel_path) != remote_sha
+                    ):
+                        to_download.append((rel_path, remote_sha))
+
+                for existing in list(ASSETS_CACHE_DIR.rglob("*")):
+                    if existing.is_file() and existing.name != ".codex_assets_shas.json":
+                        rel = existing.relative_to(ASSETS_CACHE_DIR).as_posix()
+                        if rel not in asset_entries:
+                            existing.unlink(missing_ok=True)
+                            cached_shas.pop(rel, None)
+
+                def _dl_asset(item: tuple[str, str]) -> tuple[str, str]:
+                    rel_p, r_sha = item
+                    data = self._fetch_bytes(self._raw_asset_url(rel_p), timeout=30)
+                    out = (ASSETS_CACHE_DIR / rel_p).resolve()
+                    if not str(out).startswith(str(ASSETS_CACHE_DIR.resolve())):
+                        raise RuntimeError(f"Unsafe asset path blocked: {rel_p}")
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(data)
+                    return rel_p, r_sha
+
+                if to_download:
+                    with ThreadPoolExecutor(
+                        max_workers=min(self.max_workers, len(to_download))
+                    ) as pool:
+                        futs = [pool.submit(_dl_asset, pair) for pair in to_download]
+                        for fut in as_completed(futs):
+                            rel_done, sha_done = fut.result()
+                            if sha_done:
+                                cached_shas[rel_done] = sha_done
+                            synced_count += 1
+
+                sha_record_path.write_text(json.dumps(cached_shas, indent=2), encoding="utf-8")
+                msg = (
+                    f"Scanned {len(asset_entries)} file(s) — updated {synced_count}."
+                    if synced_count
+                    else f"Scanned {len(asset_entries)} file(s) — up to date."
+                )
+            except Exception as e:
+                self._last_asset_sync_at = time.monotonic()
+                used_cache = True
+                msg = f"Using cached assets ({e})"
+
+            self._ensure_ui_files()
+            self._load_synced_data()
+            icon_p = self.get_icon_path()
+            if icon_p:
+                apply_windows_icon(icon_p)
+            return {
+                "ok": True,
+                "synced": synced_count,
+                "used_cache": used_cache,
+                "updated_self": updated_self,
+                "message": msg,
+            }
+
+    def _load_synced_data(self):
+        users_b64_path = ASSETS_CACHE_DIR / "users.b64"
+        loaded_users: list[dict] = []
+        if users_b64_path.is_file():
+            try:
+                raw_b64 = re.sub(r"\s+", "", users_b64_path.read_text(encoding="utf-8").strip())
+                decoded_json = base64.b64decode(raw_b64).decode("utf-8")
+                parsed = json.loads(decoded_json)
+                if isinstance(parsed, list):
+                    loaded_users = [u for u in parsed if isinstance(u, dict) and u.get("name")]
+            except Exception:
+                loaded_users = []
+        self._users = loaded_users
+
+        maint = {"enabled": False, "message": "", "eta": "", "allow_admin_bypass": True}
+        announcement = ""
+        status_path = ASSETS_CACHE_DIR / "status.json"
+        if status_path.is_file():
+            try:
+                st = json.loads(status_path.read_text(encoding="utf-8"))
+                if isinstance(st, dict):
+                    if isinstance(st.get("maintenance"), dict):
+                        maint.update(st["maintenance"])
+                    announcement = str(st.get("announcement") or "").strip()
+            except Exception:
+                pass
+        self._maintenance = maint
+        self._announcement = announcement
+
+        quotes = list(DEFAULT_QUOTES)
+        cfg_path = ASSETS_CACHE_DIR / "config.json"
+        if cfg_path.is_file():
+            try:
+                remote_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(remote_cfg, dict):
+                    if isinstance(remote_cfg.get("quotes"), list):
+                        parsed_q = []
+                        for item in remote_cfg["quotes"]:
+                            if isinstance(item, dict) and item.get("text"):
+                                parsed_q.append((str(item["text"]), str(item.get("author") or "CODEX")))
+                            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                                parsed_q.append((str(item[0]), str(item[1])))
+                        if parsed_q:
+                            quotes = parsed_q
+                    if "message_poll_interval_sec" in remote_cfg:
+                        self.message_poll_interval = max(
+                            30.0, float(remote_cfg["message_poll_interval_sec"])
+                        )
+            except Exception:
+                pass
+        self._quotes = quotes
+
+        meta_map: dict[str, dict] = {}
+        meta_path = ASSETS_CACHE_DIR / "games_meta.json"
+        if meta_path.is_file():
+            try:
+                gm = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(gm, dict):
+                    meta_map = {str(k): v for k, v in gm.items() if isinstance(v, dict)}
+            except Exception:
+                pass
+        self._games_meta = meta_map
+
+        msgs: list[dict] = []
+        msgs_path = ASSETS_CACHE_DIR / "messages.json"
+        if msgs_path.is_file():
+            try:
+                raw_m = json.loads(msgs_path.read_text(encoding="utf-8"))
+                if isinstance(raw_m, dict) and isinstance(raw_m.get("messages"), list):
+                    msgs = [m for m in raw_m["messages"] if isinstance(m, dict) and m.get("id")]
+                elif isinstance(raw_m, list):
+                    msgs = [m for m in raw_m if isinstance(m, dict) and m.get("id")]
+            except Exception:
+                msgs = []
+        self._remote_messages = msgs
+
+    def _is_message_expired(self, msg: dict) -> bool:
+        exp = str(msg.get("expires_at") or "").strip()
+        if not exp:
+            return False
+        try:
+            dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return datetime.now(timezone.utc) > dt
+        except Exception:
+            return False
+
+    def poll_messages_now(self, force: bool = False) -> dict:
+        """Sensible message check: refreshes messages.json periodically and delivers unseen user messages."""
+        if not self._active_user:
+            return {"ok": False, "error": "Authentication required."}
+        now = time.monotonic()
+        if not force and now < self._msg_backoff_until:
+            return {"ok": True, "messages": [], "throttled": True}
+
+        if force or (now - self._last_msg_poll_at) >= self.message_poll_interval:
+            self._last_msg_poll_at = now
+            try:
+                data = self._fetch_bytes(self._raw_asset_url("messages.json"), timeout=20)
+                out_path = ASSETS_CACHE_DIR / "messages.json"
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(data)
+                self._load_synced_data()
+            except Exception:
+                pass
+
+        active_name = str((self._active_user or {}).get("name") or "").strip().casefold()
+        delivered: list[dict] = []
+
+        with self._state_lock:
+            seen_set = set(self._state.get("seen_message_ids") or [])
+            changed_seen = False
+            for m in self._remote_messages:
+                msg_id = str(m.get("id") or "").strip()
+                if not msg_id or msg_id in seen_set:
+                    continue
+                if self._is_message_expired(m):
+                    continue
+                target = str(m.get("target") or "ALL").strip()
+                if target.casefold() not in ("all", active_name):
+                    continue
+
+                raw_btns = m.get("buttons")
+                buttons = []
+                if isinstance(raw_btns, list) and raw_btns:
+                    for b in raw_btns:
+                        if isinstance(b, dict) and b.get("label"):
+                            buttons.append(
+                                {
+                                    "label": str(b["label"]),
+                                    "variant": str(b.get("variant") or "primary"),
+                                }
+                            )
+                        elif isinstance(b, str) and b.strip():
+                            buttons.append({"label": b.strip(), "variant": "primary"})
+                if not buttons:
+                    buttons = [{"label": "Sure", "variant": "primary"}]
+
+                payload = {
+                    "id": msg_id,
+                    "from": str(m.get("from") or "ADMIN"),
+                    "title": str(m.get("title") or "Message"),
+                    "body": str(m.get("body") or ""),
+                    "style": str(m.get("style") or "info"),
+                    "buttons": buttons,
+                }
+                delivered.append(payload)
+                seen_set.add(msg_id)
+                self._state["seen_message_ids"] = list(seen_set)[-300:]
+                changed_seen = True
+
+            if changed_seen:
+                self._save_state()
+
+        for item in delivered:
+            self._emit_popup_message(item)
+
+        return {"ok": True, "messages": delivered}
+
+    def pick_next_quote(self) -> dict:
+        pool = self._quotes or DEFAULT_QUOTES
+        idxs = list(range(len(pool)))
+        if len(idxs) > 1 and self._last_quote_idx in idxs:
+            idxs.remove(self._last_quote_idx)
+        chosen = random.choice(idxs)
+        self._last_quote_idx = chosen
+        text, author = pool[chosen]
+        return {"lines": text.splitlines() or [text], "author": author}
+
+    def cycle_quote(self) -> dict:
+        return self.pick_next_quote()
+
+    def bootstrap_client(self) -> dict:
+        sync_res = self.sync_assets(force=False, allow_self_update=True)
+        with self._state_lock:
+            cfg = dict(self._state["config"])
+        return {
+            "ok": True,
+            "config": cfg,
+            "installed_packages": INSTALLED_BOOT_PACKAGES,
+            "quote": self.pick_next_quote(),
+            "announcement": self._announcement,
+            "servers": self._serialize_servers(),
+            "sync_message": sync_res.get("message", ""),
+            "updated_self": bool(sync_res.get("updated_self")),
+        }
+
+    def _find_user_record(self, name: str) -> dict | None:
+        target = (name or "").strip().casefold()
+        if not target:
+            return None
+        for u in self._users:
+            if str(u.get("name", "")).strip().casefold() == target:
+                return u
+        return None
+
+    def check_user_name(self, name: str) -> dict:
+        clean_name = (name or "").strip()
+        if not clean_name:
+            return {"ok": False, "error": "Please enter your name."}
+        rec = self._find_user_record(clean_name)
+        if not rec:
+            return {"ok": False, "error": f'"{clean_name}" is not a registered user.'}
+        if bool(rec.get("disabled", False)):
+            return {"ok": False, "error": "This account is currently disabled."}
+        return {"ok": True, "name": str(rec.get("name")).strip()}
+
+    def verify_login(self, name: str, password: str) -> dict:
+        clean_name = (name or "").strip()
+        key = clean_name.casefold()
+        now = time.monotonic()
+
+        attempts, locked_until = self._failed_attempts.get(key, (0, 0.0))
+        if now < locked_until:
+            wait_sec = int(locked_until - now) + 1
+            return {"ok": False, "error": f"Too many failed attempts. Try again in {wait_sec}s."}
+
+        rec = self._find_user_record(clean_name)
+        if not rec:
+            return {"ok": False, "error": "User not found."}
+        if bool(rec.get("disabled", False)):
+            return {"ok": False, "error": "This account is disabled."}
+
+        iterations = int(rec.get("iterations", 200_000))
+        ok = verify_salted_password(
+            password=password or "",
+            salt_b64=str(rec.get("salt") or ""),
+            expected_hash_hex=str(rec.get("password_hash") or ""),
+            iterations=iterations,
+        )
+        if not ok:
+            attempts += 1
+            cooldown = min(60.0, 2.0 ** min(attempts, 5)) if attempts >= 3 else 0.0
+            self._failed_attempts[key] = (attempts, now + cooldown)
+            extra = f" (cooldown {int(cooldown)}s)" if cooldown > 0 else ""
+            return {"ok": False, "error": f"Incorrect password.{extra}"}
+
+        self._failed_attempts.pop(key, None)
+        user_session = {
+            "name": str(rec.get("name")).strip(),
+            "role": str(rec.get("role") or "member").strip().lower(),
+            "badge": str(rec.get("badge") or "").strip(),
+        }
+        self._active_user = user_session
+        self._last_msg_poll_at = 0.0
+        msg_res = self.poll_messages_now(force=True)
+        return {
+            "ok": True,
+            "user": user_session,
+            "maintenance": dict(self._maintenance),
+            "pending_messages": msg_res.get("messages") or [],
+        }
+
+    def logout(self) -> dict:
+        self._active_user = None
+        return {"ok": True}
+
+    def _require_auth(self) -> tuple[bool, dict]:
+        if not self._active_user:
+            return False, {"ok": False, "error": "Authentication required."}
+        return True, {}
+
+    def _require_admin(self) -> tuple[bool, dict]:
+        ok, err = self._require_auth()
+        if not ok:
+            return False, err
+        if (self._active_user or {}).get("role") != "admin":
+            return False, {"ok": False, "error": "Admin privileges required."}
+        return True, {}
+
+    def _serialize_servers(self) -> list[dict]:
+        with self._server_lock:
+            now = time.monotonic()
+            return [
+                {
+                    "port": port,
+                    "number": info["number"],
+                    "name": info["name"],
+                    "url": info["url"],
+                    "elapsed_label": format_duration(now - info["started_at"]),
+                }
+                for port, info in sorted(self._servers.items())
+            ]
+
+    def _fetch_repo_games_tree(self) -> dict[str, list[dict]]:
+        url = (
+            f"https://api.github.com/repos/{quote(self.games_owner)}/{quote(self.games_repo)}"
+            f"/git/trees/{quote(self.games_branch)}?recursive=1"
+        )
+        resp = self.session.get(url, timeout=30)
+        if resp.status_code in (403, 429):
+            raise RuntimeError("GitHub API rate limit reached.")
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("truncated"):
+            raise RuntimeError("Repository tree truncated by GitHub API.")
+
+        prefix = self.games_folder + "/"
+        grouped: dict[str, list[dict]] = {}
+        for item in data.get("tree", []):
+            if item.get("type") != "blob":
+                continue
+            path = item.get("path", "")
+            if not path.startswith(prefix):
+                continue
+            rel = path[len(prefix) :]
+            if "/" not in rel:
+                continue
+            game_name, sub_path = rel.split("/", 1)
+            if not game_name or not sub_path:
+                continue
+            grouped.setdefault(game_name, []).append(
+                {
+                    "path": sub_path,
+                    "sha": item.get("sha", ""),
+                    "size": int(item.get("size") or 0),
+                }
+            )
+
+        for name in grouped:
+            grouped[name].sort(key=lambda x: x["path"])
+        return grouped
+
+    def _load_index_cache(self) -> list[dict]:
+        if INDEX_CACHE_PATH.exists():
+            try:
+                raw = json.loads(INDEX_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    return raw
+            except Exception:
+                pass
+        return []
+
+    def _save_index_cache(self, games: list[dict]):
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            INDEX_CACHE_PATH.write_text(json.dumps(games, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _has_java_installed(self) -> bool:
+        if shutil.which("java"):
+            return True
+        if sys.platform == "win32":
+            for env_var in ("JAVA_HOME", "ProgramFiles", "ProgramFiles(x86)"):
+                base = os.environ.get(env_var)
+                if base and Path(base).exists():
+                    for candidate in Path(base).rglob("java.exe"):
+                        if candidate.is_file():
+                            return True
+        return False
+
+    def _build_minecraft_card(self, counts: dict, times: dict) -> dict:
+        num = MINECRAFT_GAME_NUMBER
+        plays = int(counts.get(str(num), 0))
+        p_sec = float(times.get(str(num), 0.0))
+        has_pmc = shutil.which("portablemc") is not None
+        return {
+            "number": num,
+            "name": MINECRAFT_GAME_NAME,
+            "title": "Minecraft",
+            "launch_mode": "minecraft_desktop",
+            "no_browser": True,
+            "tags": ["Sandbox", "portablemc", "Desktop"],
+            "window": {"width": 1280, "height": 780, "resizable": True},
+            "files": [],
+            "cached": has_pmc,
+            "plays": plays,
+            "playtime_sec": p_sec,
+            "playtime_label": format_duration(p_sec),
+        }
+
+    def _enrich_games(self, games: list[dict]) -> list[dict]:
+        with self._state_lock:
+            counts = dict(self._state["play_counts"])
+            times = dict(self._state["playtime_sec"])
+        enriched = []
+        for g in games:
+            num = int(g["number"])
+            name = str(g["name"])
+            meta = self._games_meta.get(name, {})
+            plays = int(counts.get(str(num), 0))
+            p_sec = float(times.get(str(num), 0.0))
+            enriched.append(
+                {
+                    **g,
+                    "title": meta.get("title") or name,
+                    "launch_mode": "web",
+                    "no_browser": False,
+                    "tags": meta.get("tags") if isinstance(meta.get("tags"), list) else [],
+                    "window": meta.get("window") if isinstance(meta.get("window"), dict) else {},
+                    "cached": (GAMES_CACHE_DIR / name / "index.html").is_file(),
+                    "plays": plays,
+                    "playtime_sec": p_sec,
+                    "playtime_label": format_duration(p_sec),
+                }
+            )
+        enriched.append(self._build_minecraft_card(counts, times))
+        return enriched
+
+    def get_games_list(self, force_refresh: bool = False, offline_only: bool = False) -> dict:
+        ok, err = self._require_auth()
+        if not ok:
+            return err
+
+        cached = self._load_index_cache()
+        if offline_only:
+            return {
+                "ok": True,
+                "games": self._enrich_games(cached),
+                "servers": self._serialize_servers(),
+            }
+
+        if cached and not force_refresh:
+            return {
+                "ok": True,
+                "games": self._enrich_games(cached),
+                "servers": self._serialize_servers(),
+            }
+
+        try:
+            grouped = self._fetch_repo_games_tree()
+            names = sorted(grouped.keys(), key=lambda s: s.lower())
+            games = [
+                {"number": idx, "name": name, "files": grouped[name]}
+                for idx, name in enumerate(names, start=1)
+            ]
+            self._save_index_cache(games)
+            return {
+                "ok": True,
+                "games": self._enrich_games(games),
+                "servers": self._serialize_servers(),
+            }
+        except Exception as e:
+            if cached:
                 return {
-                    "ok": False,
-                    "progress": err_progress,
-                    "games": games_snap,
-                    "active_ports": ports_snap,
-                    "status": self.status,
+                    "ok": True,
+                    "games": self._enrich_games(cached),
+                    "servers": self._serialize_servers(),
+                    "warning": str(e),
                 }
+            return {"ok": False, "error": str(e), "servers": self._serialize_servers()}
 
-    def stop_all(self):
-        with self.lock:
-            instances = list(self.servers.values())
-            self.servers.clear()
-            self.game_ports.clear()
-            self.port_info.clear()
-        for httpd in instances:
-            self._shutdown_server_instance(httpd)
+    def _backup_game_save(self, game_name: str):
+        save_dir = SAVES_CACHE_DIR / game_name
+        save_dir.mkdir(parents=True, exist_ok=True)
+        meta_file = save_dir / "save_snapshot.json"
+        with self._state_lock:
+            snap = {
+                "updated_at": datetime.now().isoformat(),
+                "play_counts": self._state.get("play_counts", {}),
+                "playtime_sec": self._state.get("playtime_sec", {}),
+            }
+        try:
+            meta_file.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
+    def _download_game_file(self, game_name: str, file_info: dict, dest_dir: Path) -> int:
+        rel_file = file_info["path"]
+        encoded_parts = "/".join(quote(part) for part in rel_file.split("/"))
+        raw_url = (
+            f"https://raw.githubusercontent.com/{quote(self.games_owner)}/{quote(self.games_repo)}"
+            f"/{quote(self.games_branch)}/{quote(self.games_folder)}/{quote(game_name)}/{encoded_parts}"
+        )
+        content = self._fetch_bytes(raw_url, timeout=60)
+        lfs_ptr = _parse_lfs_pointer(content)
+        if lfs_ptr is not None:
+            oid, size = lfs_ptr
+            lfs_url = _resolve_lfs_download_url(
+                self.session, self.games_owner, self.games_repo, oid, size
+            )
+            resp = self.session.get(lfs_url, stream=True, timeout=180)
+            resp.raise_for_status()
+            chunks = [c for c in resp.iter_content(chunk_size=65536) if c]
+            content = b"".join(chunks)
 
-def make_ui_handler(state: LauncherState):
-    class UIHandler(QuietUIHandler):
-        def _send_json(self, payload: dict, code: int = 200):
-            raw = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+        out_path = (dest_dir / rel_file).resolve()
+        if not str(out_path).startswith(str(dest_dir.resolve())):
+            raise RuntimeError(f"Unsafe path blocked: {rel_file}")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(content)
+        return len(content)
 
-        def do_GET(self):
-            parsed = urlparse(self.path)
-            if parsed.path in ("/", "/index.html"):
-                body = HTML_PAGE.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if parsed.path == "/api/games":
-                with state.lock:
-                    quote_snap = dict(state.quote)
-                    status_snap = state.status
-                self._send_json(
+    def _ensure_game_smart_cached(
+        self,
+        game_number: int,
+        game_name: str,
+        files: list[dict],
+        force_redownload: bool,
+        offline_only: bool = False,
+    ) -> tuple[Path, str]:
+        dest_dir = GAMES_CACHE_DIR / game_name
+        manifest_file = dest_dir / ".codex_manifest.json"
+        index_file = dest_dir / "index.html"
+
+        if offline_only:
+            if not index_file.is_file():
+                raise RuntimeError(f"'{game_name}' is not cached locally for offline play.")
+            self._emit_progress(
+                {
+                    "game_number": game_number,
+                    "game_name": game_name,
+                    "stage": "Loaded from offline cache",
+                    "current_file": "index.html",
+                    "percent": 100.0,
+                }
+            )
+            return dest_dir, "Offline Cache"
+
+        desired_shas = {f["path"]: f.get("sha", "") for f in files if f.get("path")}
+        cached_shas: dict[str, str] = {}
+        if manifest_file.is_file():
+            try:
+                cached_shas = json.loads(manifest_file.read_text(encoding="utf-8"))
+            except Exception:
+                cached_shas = {}
+
+        if force_redownload:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            cached_shas = {}
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        changed_files: list[dict] = []
+        for f in files:
+            p = f["path"]
+            target = dest_dir / p
+            expected_sha = f.get("sha", "")
+            if not target.is_file() or not expected_sha or cached_shas.get(p) != expected_sha:
+                changed_files.append(f)
+
+        if desired_shas:
+            for existing in list(dest_dir.rglob("*")):
+                if existing.is_file() and existing.name != ".codex_manifest.json":
+                    rel = existing.relative_to(dest_dir).as_posix()
+                    if rel not in desired_shas:
+                        existing.unlink(missing_ok=True)
+
+        if not changed_files and index_file.is_file():
+            self._emit_progress(
+                {
+                    "game_number": game_number,
+                    "game_name": game_name,
+                    "stage": "Verified local cache (up to date)",
+                    "current_file": "index.html",
+                    "percent": 85.0,
+                }
+            )
+            return dest_dir, "Local Cache"
+
+        total = len(changed_files)
+        done = 0
+        downloaded_bytes = 0
+        start_t = time.monotonic()
+
+        with ThreadPoolExecutor(max_workers=min(self.max_workers, max(1, total))) as pool:
+            futs = {
+                pool.submit(self._download_game_file, game_name, f, dest_dir): f
+                for f in changed_files
+            }
+            for fut in as_completed(futs):
+                f_info = futs[fut]
+                nbytes = fut.result()
+                done += 1
+                downloaded_bytes += nbytes
+                cached_shas[f_info["path"]] = f_info.get("sha", "")
+                bps = downloaded_bytes / max(0.05, time.monotonic() - start_t)
+                pct = 10.0 + (done / max(1, total)) * 75.0
+                self._emit_progress(
                     {
-                        "games": state.serialize_games(),
-                        "active_ports": state.get_active_ports(),
-                        "status": status_snap,
-                        "quote": quote_snap,
+                        "game_number": game_number,
+                        "game_name": game_name,
+                        "stage": f"Syncing game files ({format_speed(bps)})",
+                        "current_file": f_info["path"],
+                        "percent": round(pct, 1),
                     }
                 )
-                return
-            if parsed.path == "/api/quote":
-                self._send_json({"quote": state.next_quote()})
-                return
-            if parsed.path == "/api/progress":
-                self._send_json(state.get_progress())
-                return
-            self.send_response(404)
-            self.end_headers()
 
-        def do_POST(self):
-            parsed = urlparse(self.path)
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        manifest_file.write_text(json.dumps(cached_shas, indent=2), encoding="utf-8")
+        if not index_file.is_file():
+            raise RuntimeError(f"'{game_name}' has no index.html.")
+
+        with self._state_lock:
+            self._state["metrics"]["total_downloaded_bytes"] = (
+                int(self._state["metrics"].get("total_downloaded_bytes", 0)) + downloaded_bytes
+            )
+            self._save_state()
+
+        return dest_dir, "GitHub Stream"
+
+    def _record_playtime(self, game_number: int, elapsed_sec: float):
+        sec = max(0.0, float(elapsed_sec or 0.0))
+        if sec <= 0:
+            return
+        with self._state_lock:
+            k = str(game_number)
+            self._state["playtime_sec"][k] = float(self._state["playtime_sec"].get(k, 0.0)) + sec
+            self._state["metrics"]["total_playtime_sec"] = (
+                float(self._state["metrics"].get("total_playtime_sec", 0.0)) + sec
+            )
+            for entry in reversed(self._state["activity"]):
+                if int(entry.get("number", -1)) == int(game_number):
+                    prev = float(entry.get("duration_sec", 0.0)) + sec
+                    entry["duration_sec"] = round(prev, 1)
+                    entry["duration_label"] = format_duration(prev)
+                    break
+            self._save_state()
+
+    def _start_game_server(self, game_number: int, game_name: str, game_dir: Path) -> tuple[int, str]:
+        with self._server_lock:
+            for port, info in self._servers.items():
+                if info["number"] == game_number:
+                    return port, info["url"]
+
+        preferred = BASE_PORT + game_number
+        port, _ = find_free_port(preferred)
+        handler = partial(GameBootHTTPHandler, directory=str(game_dir))
+        server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{port}/index.html"
+
+        with self._server_lock:
+            self._servers[port] = {
+                "number": game_number,
+                "name": game_name,
+                "url": url,
+                "server": server,
+                "started_at": time.monotonic(),
+            }
+        return port, url
+
+    def _stop_server_internal(self, port: int):
+        with self._server_lock:
+            info = self._servers.pop(port, None)
+        if not info:
+            return
+        elapsed = time.monotonic() - float(info.get("started_at", time.monotonic()))
+        self._record_playtime(int(info["number"]), elapsed)
+        self._backup_game_save(str(info["name"]))
+        try:
+            info["server"].shutdown()
+            info["server"].server_close()
+        except Exception:
+            pass
+
+    def stop_server(self, port: int) -> dict:
+        self._stop_server_internal(int(port))
+        return {"ok": True, "servers": self._serialize_servers()}
+
+    def stop_all_servers(self) -> dict:
+        with self._server_lock:
+            ports = list(self._servers.keys())
+        for p in ports:
+            self._stop_server_internal(p)
+        return {"ok": True, "servers": []}
+
+    def open_game_window(self, url: str, name: str, number: int, win_cfg: dict | None = None):
+        w = int((win_cfg or {}).get("width") or 1200)
+        h = int((win_cfg or {}).get("height") or 800)
+        resizable = bool((win_cfg or {}).get("resizable", True))
+
+        def _spawn():
             try:
-                body = json.loads(raw_body) if raw_body else {}
+                webview.create_window(
+                    title=f"#{number} — {name} | CODEX-RETURNS",
+                    url=url,
+                    width=w,
+                    height=h,
+                    resizable=resizable,
+                )
             except Exception:
-                body = {}
+                pass
 
-            if parsed.path == "/api/refresh":
-                self._send_json(state.refresh_games())
-                return
-            if parsed.path == "/api/launch":
-                num = int(body.get("num", 0))
-                force_flag = bool(body.get("force_redownload", False))
-                self._send_json(state.launch_game(num, force_redownload=force_flag))
-                return
-            if parsed.path == "/api/stop_port":
-                port = int(body.get("port", 0))
-                self._send_json(state.stop_port(port))
-                return
-            self.send_response(404)
-            self.end_headers()
+        threading.Thread(target=_spawn, daemon=True).start()
 
-    return UIHandler
+    def _launch_minecraft(self) -> dict:
+        self._emit_progress(
+            {
+                "game_number": MINECRAFT_GAME_NUMBER,
+                "game_name": MINECRAFT_GAME_NAME,
+                "stage": "Checking portablemc & Java...",
+                "percent": 20.0,
+            }
+        )
+        if shutil.which("portablemc") is None:
+            self._emit_progress(
+                {
+                    "game_number": MINECRAFT_GAME_NUMBER,
+                    "game_name": MINECRAFT_GAME_NAME,
+                    "stage": "Installing portablemc via pip...",
+                    "percent": 45.0,
+                }
+            )
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "portablemc"])
+
+        if not self._has_java_installed():
+            return {
+                "ok": False,
+                "error": "Java was not found on your system.",
+                "java_instructions": (
+                    "1. Open Windows Search (Start / Win key).\n"
+                    "2. Search for 'Software Center' and open it.\n"
+                    "3. Inside Software Center, search for 'Java'.\n"
+                    "4. Install both Java results that show up (including the Java runtime/JRE), then launch Minecraft again."
+                ),
+                "servers": self._serialize_servers(),
+            }
+
+        self._emit_progress(
+            {
+                "game_number": MINECRAFT_GAME_NUMBER,
+                "game_name": MINECRAFT_GAME_NAME,
+                "stage": "Starting portablemc...",
+                "percent": 80.0,
+            }
+        )
+        proc = subprocess.Popen(["portablemc", "start"])
+        self._backup_game_save(MINECRAFT_GAME_NAME)
+
+        def _watch_mc():
+            t0 = time.monotonic()
+            proc.wait()
+            self._record_playtime(MINECRAFT_GAME_NUMBER, time.monotonic() - t0)
+            self._backup_game_save(MINECRAFT_GAME_NAME)
+
+        threading.Thread(target=_watch_mc, daemon=True).start()
+
+        actor = (self._active_user or {}).get("name") or "User"
+        with self._state_lock:
+            k = str(MINECRAFT_GAME_NUMBER)
+            self._state["play_counts"][k] = int(self._state["play_counts"].get(k, 0)) + 1
+            self._state["metrics"]["total_launches"] = (
+                int(self._state["metrics"].get("total_launches", 0)) + 1
+            )
+            self._state["activity"].append(
+                {
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %I:%M:%S %p"),
+                    "user": actor,
+                    "number": MINECRAFT_GAME_NUMBER,
+                    "name": MINECRAFT_GAME_NAME,
+                    "port": "APP",
+                    "source": "portablemc",
+                    "duration_sec": 0.0,
+                    "duration_label": "0s",
+                }
+            )
+            self._state["activity"] = self._state["activity"][-120:]
+            self._save_state()
+
+        self._emit_progress(
+            {
+                "game_number": MINECRAFT_GAME_NUMBER,
+                "game_name": MINECRAFT_GAME_NAME,
+                "stage": "Minecraft running via portablemc start",
+                "percent": 100.0,
+            }
+        )
+        return {
+            "ok": True,
+            "number": MINECRAFT_GAME_NUMBER,
+            "name": MINECRAFT_GAME_NAME,
+            "mode": "app",
+            "no_browser": True,
+            "servers": self._serialize_servers(),
+        }
+
+    def launch_game_by_number(
+        self,
+        game_number: int,
+        force_redownload: bool = False,
+        run_mode: str = "app",
+        offline_only: bool = False,
+    ) -> dict:
+        ok, err = self._require_auth()
+        if not ok:
+            return err
+
+        num = int(game_number)
+        if num == MINECRAFT_GAME_NUMBER:
+            try:
+                return self._launch_minecraft()
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "error": str(e),
+                    "servers": self._serialize_servers(),
+                }
+
+        list_res = self.get_games_list(force_refresh=False, offline_only=offline_only)
+        if not list_res.get("ok"):
+            return {
+                "ok": False,
+                "error": list_res.get("error", "Could not load games."),
+                "servers": self._serialize_servers(),
+            }
+
+        target = next((g for g in list_res["games"] if int(g["number"]) == num), None)
+        if target is None and not offline_only:
+            list_res = self.get_games_list(force_refresh=True, offline_only=False)
+            target = next((g for g in list_res.get("games", []) if int(g["number"]) == num), None)
+        if target is None:
+            return {
+                "ok": False,
+                "error": f"Game #{num} not found.",
+                "servers": self._serialize_servers(),
+            }
+
+        game_name = target["name"]
+        files = target.get("files") or [{"path": "index.html", "sha": ""}]
+        game_dir, source = self._ensure_game_smart_cached(
+            num,
+            game_name,
+            files,
+            bool(force_redownload),
+            offline_only=bool(offline_only),
+        )
+        port, url = self._start_game_server(num, game_name, game_dir)
+        self._backup_game_save(game_name)
+
+        chosen_mode = (run_mode or "app").strip().lower()
+        copied = False
+        instructions = ""
+        if chosen_mode == "browser":
+            copied = copy_to_clipboard(url)
+            instructions = (
+                f"Localhost link: {url}\n"
+                f"Clipboard: {'Copied automatically' if copied else 'Copy manually'}\n"
+                "1. Open your web browser.\n"
+                "2. Click the address/search bar at the top.\n"
+                "3. Press Ctrl+V (or Cmd+V) to paste the link and press Enter."
+            )
+        else:
+            self.open_game_window(url, game_name, num, target.get("window"))
+
+        actor = (self._active_user or {}).get("name") or "User"
+        with self._state_lock:
+            k = str(num)
+            self._state["play_counts"][k] = int(self._state["play_counts"].get(k, 0)) + 1
+            self._state["metrics"]["total_launches"] = (
+                int(self._state["metrics"].get("total_launches", 0)) + 1
+            )
+            self._state["activity"].append(
+                {
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %I:%M:%S %p"),
+                    "user": actor,
+                    "number": num,
+                    "name": game_name,
+                    "port": port,
+                    "source": "Offline Cache" if offline_only else source,
+                    "duration_sec": 0.0,
+                    "duration_label": "0s",
+                }
+            )
+            self._state["activity"] = self._state["activity"][-120:]
+            self._save_state()
+
+        self._emit_progress(
+            {"game_number": num, "game_name": game_name, "stage": "Running", "percent": 100.0}
+        )
+        return {
+            "ok": True,
+            "number": num,
+            "name": game_name,
+            "port": port,
+            "url": url,
+            "mode": chosen_mode,
+            "copied": copied,
+            "instructions": instructions,
+            "servers": self._serialize_servers(),
+        }
+
+    def get_library_details(self) -> dict:
+        ok, err = self._require_auth()
+        if not ok:
+            return err
+        items = []
+        total_bytes = 0
+        if GAMES_CACHE_DIR.exists():
+            for folder in sorted(GAMES_CACHE_DIR.iterdir(), key=lambda p: p.name.lower()):
+                if not folder.is_dir():
+                    continue
+                sz = get_dir_size_bytes(folder)
+                total_bytes += sz
+                cnt = sum(
+                    1
+                    for f in folder.rglob("*")
+                    if f.is_file() and f.name != ".codex_manifest.json"
+                )
+                items.append(
+                    {
+                        "name": folder.name,
+                        "size_label": format_size(sz),
+                        "file_count": cnt,
+                        "can_run_offline": (folder / "index.html").is_file(),
+                    }
+                )
+        return {"ok": True, "items": items, "total_size_label": format_size(total_bytes)}
+
+    def launch_cached_game_offline(self, game_name: str, run_mode: str = "app") -> dict:
+        ok, err = self._require_auth()
+        if not ok:
+            return err
+        safe = Path(str(game_name or "")).name
+        if not safe or not (GAMES_CACHE_DIR / safe / "index.html").is_file():
+            return {"ok": False, "error": f"'{safe}' is not available in offline cache."}
+
+        cached_list = self._load_index_cache()
+        found = next((g for g in cached_list if str(g.get("name")) == safe), None)
+        num = int(found["number"]) if found else (abs(hash(safe)) % 900 + 100)
+        return self.launch_game_by_number(
+            num, force_redownload=False, run_mode=run_mode, offline_only=True
+        )
+
+    def delete_game_cache(self, game_name: str) -> dict:
+        ok, err = self._require_auth()
+        if not ok:
+            return err
+        safe = Path(str(game_name or "")).name
+        if safe:
+            shutil.rmtree(GAMES_CACHE_DIR / safe, ignore_errors=True)
+        return {"ok": True}
+
+    def clear_all_game_cache(self) -> dict:
+        ok, err = self._require_auth()
+        if not ok:
+            return err
+        if GAMES_CACHE_DIR.exists():
+            shutil.rmtree(GAMES_CACHE_DIR, ignore_errors=True)
+            GAMES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return {"ok": True}
+
+    def get_activity(self) -> dict:
+        ok, err = self._require_auth()
+        if not ok:
+            return err
+        with self._state_lock:
+            items = list(reversed(self._state["activity"]))
+        return {"ok": True, "items": items}
+
+    def get_system_telemetry(self) -> dict:
+        with self._server_lock:
+            active_cnt = len(self._servers)
+        with self._state_lock:
+            total_pt = float(self._state["metrics"].get("total_playtime_sec", 0.0))
+            total_launches = int(self._state["metrics"].get("total_launches", 0))
+        cached_cnt = (
+            sum(
+                1
+                for p in GAMES_CACHE_DIR.iterdir()
+                if p.is_dir() and (p / "index.html").is_file()
+            )
+            if GAMES_CACHE_DIR.exists()
+            else 0
+        )
+        return get_system_stats(
+            active_cnt,
+            cached_cnt,
+            time.monotonic() - self._started_at,
+            total_pt,
+            total_launches,
+        )
+
+    def save_settings(self, new_cfg: dict) -> dict:
+        if not isinstance(new_cfg, dict):
+            return {"ok": False, "error": "Invalid settings."}
+        try:
+            with self._state_lock:
+                merged = dict(self._state["config"])
+                for k in (
+                    "assets_repo_url",
+                    "assets_branch",
+                    "games_repo_url",
+                    "games_branch",
+                    "games_folder",
+                    "bg_interaction_mode",
+                ):
+                    if k in new_cfg and str(new_cfg[k]).strip():
+                        merged[k] = str(new_cfg[k]).strip()
+                if "max_workers" in new_cfg:
+                    merged["max_workers"] = max(1, min(64, int(new_cfg["max_workers"])))
+                if "bg_density" in new_cfg:
+                    merged["bg_density"] = max(40, min(180, int(new_cfg["bg_density"])))
+                if "show_boot_overlay" in new_cfg:
+                    merged["show_boot_overlay"] = bool(new_cfg["show_boot_overlay"])
+                self._apply_config_to_runtime(merged)
+                self._state["config"] = merged
+                self._save_state()
+            return {"ok": True, "config": merged}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def admin_build_message_snippet(
+        self, target: str, title: str, body: str, button_labels: list[str]
+    ) -> dict:
+        ok, err = self._require_admin()
+        if not ok:
+            return err
+        clean_target = (target or "ALL").strip() or "ALL"
+        clean_title = (title or "Notice").strip() or "Notice"
+        clean_body = (body or "").strip()
+        if not clean_body:
+            return {"ok": False, "error": "Message body cannot be empty."}
+
+        labels = [str(x).strip() for x in (button_labels or []) if str(x).strip()]
+        if not labels:
+            labels = ["Sure"]
+
+        entry = {
+            "id": f"msg-{int(time.time())}-{random.randint(100, 999)}",
+            "target": clean_target,
+            "from": str((self._active_user or {}).get("name") or "ADMIN"),
+            "title": clean_title,
+            "body": clean_body,
+            "style": "info",
+            "buttons": [
+                {"label": lbl, "variant": "primary" if idx == 0 else "ghost"}
+                for idx, lbl in enumerate(labels)
+            ],
+        }
+        snippet = json.dumps(entry, indent=2)
+        copy_to_clipboard(snippet)
+        return {"ok": True, "entry": entry, "snippet": snippet}
+
+    def admin_upsert_user_b64(
+        self, name: str, password: str, role: str = "member", badge: str = "", disabled: bool = False
+    ) -> dict:
+        ok, err = self._require_admin()
+        if not ok:
+            return err
+
+        self._load_synced_data()
+        existing_users = [dict(u) for u in self._users]
+        clean_name = (name or "").strip()
+        if not clean_name:
+            return {"ok": False, "error": "User name is required."}
+
+        idx = next(
+            (i for i, u in enumerate(existing_users) if str(u.get("name", "")).strip().casefold() == clean_name.casefold()),
+            -1,
+        )
+
+        if idx >= 0 and not (password or ""):
+            existing_users[idx]["name"] = clean_name
+            existing_users[idx]["role"] = (role or "member").strip().lower()
+            existing_users[idx]["badge"] = (badge or "").strip()
+            existing_users[idx]["disabled"] = bool(disabled)
+        else:
+            rec = create_salted_password_record(
+                name=clean_name,
+                password=password or "",
+                role=role,
+                badge=badge,
+                disabled=disabled,
+            )
+            if idx >= 0:
+                existing_users[idx] = rec
+            else:
+                existing_users.append(rec)
+
+        self._users = existing_users
+        b64_str = base64.b64encode(
+            json.dumps(existing_users, indent=2).encode("utf-8")
+        ).decode("ascii")
+        try:
+            (ASSETS_CACHE_DIR / "users.b64").write_text(b64_str + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        copy_to_clipboard(b64_str)
+
+        summary = [
+            {
+                "name": u.get("name"),
+                "role": u.get("role", "member"),
+                "badge": u.get("badge", ""),
+                "disabled": bool(u.get("disabled", False)),
+            }
+            for u in existing_users
+        ]
+        return {"ok": True, "users_b64": b64_str, "users": summary}
+
+
+def main():
+    hide_console_window()
+    api = LauncherAPI()
+    api.sync_assets(force=False, allow_self_update=True)
+    ui_port = api.start_ui_server()
+    ui_url = f"http://127.0.0.1:{ui_port}/ui/index.html"
+    icon_p = api.get_icon_path()
+
+    window = webview.create_window(
+        title=WINDOW_TITLE,
+        url=ui_url,
+        js_api=api,
+        width=1360,
+        height=860,
+        min_size=(900, 600),
+        resizable=True,
+    )
+    api.set_window(window)
+    window.events.shown += lambda: maximize_app_window(window, icon_p)
+
+    try:
+        webview.start(debug=False)
+    finally:
+        api.stop_all_servers()
+        if api._ui_server:
+            try:
+                api._ui_server.shutdown()
+                api._ui_server.server_close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
-    hide_console_window()
-    state = LauncherState()
-    ui_port, _ = find_free_port(None)
-    ui_server = ThreadingHTTPServer(("127.0.0.1", ui_port), make_ui_handler(state))
-    threading.Thread(target=ui_server.serve_forever, daemon=True).start()
-
-    window = webview.create_window(
-        title="Ali's Productions presents CodeX-Returns",
-        url=f"http://127.0.0.1:{ui_port}/",
-        width=1366,
-        height=820,
-        min_size=(860, 600),
-        maximized=True,
-        background_color="#000000",
-    )
-    try:
-        webview.start(func=lambda: maximize_app_window(window))
-    finally:
-        state.stop_all()
-        ui_server.shutdown()
-        ui_server.server_close()
+    main()
